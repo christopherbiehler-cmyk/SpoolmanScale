@@ -19,6 +19,7 @@
 #include "web/web_pages.h"
 #include "web/web_portal.h"
 #include "web/web_shell.h"
+#include "web/web_local_test.h"
 
 // ArduinoJson has to come after lang.h anywhere the T() macro is in scope.
 // Nothing here includes lang.h, so the plain include is safe.
@@ -260,6 +261,9 @@ static void registerRoutes() {
 
   registerAssetRoutes(ota_server);
   registerStaticRoutes(ota_server);
+#ifdef LOCAL_TEST_ROUTES
+  localTestRoutes(ota_server);
+#endif
 
   // Every page and every endpoint it owns, straight from the one table. The
   // page route itself is wrapped here so the gate check and the chrome happen

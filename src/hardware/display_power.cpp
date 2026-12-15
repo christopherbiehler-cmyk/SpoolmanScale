@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <esp_sleep.h>
 #include <math.h>
+#include "hardware/local_storage_hw.h"
 #include "services/nfc_wake_test.h"
 #include "services/sleep_cuts.h"
 #include "services/user_options.h"
@@ -32,6 +33,10 @@ void displayPowerInit() {
 
 bool displayIdleFor(uint32_t ms) {
   return is_dimmed && (millis() - last_activity_ms) >= ms;
+}
+
+bool displayQuietFor(uint32_t ms) {
+  return (millis() - last_activity_ms) >= ms;
 }
 
 void resetActivityTimer() {
@@ -93,6 +98,9 @@ void handlePowerManagement() {
   // into deep sleep right after booting.
   if (sleep_now || (sleep_timeout_ms > 0 && !tag_present &&
                     elapsed >= (unsigned long)sleep_timeout_ms)) {
+    // Deep sleep waits until a running stand write or verify is finished
+    // (N-11): the loop keeps stepping the storage, the next pass sleeps.
+    if (!localStorageSleepReady()) return;
     Serial.println("Deep sleep...");
     logSD(sleep_now ? "Deep sleep: entering, asked for over the web" : "Deep sleep: entering");
     const bool wake_armed = nfcWakeTestBeforeSleep();   // false unless the wake test is on

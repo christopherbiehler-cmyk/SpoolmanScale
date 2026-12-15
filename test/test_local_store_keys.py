@@ -120,6 +120,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store_format.cpp"),
                     str(root / "src/services/local_store_entries.cpp"),
                     str(root / "src/services/local_store.cpp"),
+                    str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/material_family.cpp"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

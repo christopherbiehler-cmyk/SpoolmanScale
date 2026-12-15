@@ -201,13 +201,17 @@ jobs:
         run: python3 test/test_local_store_archive.py
       - name: Test local store history
         run: python3 test/test_local_store_history.py
+      - name: Test local store storage layer
+        run: python3 test/test_local_store_storage.py
+      - name: Test local store power failure at every write step
+        run: python3 test/test_local_store_powerfail.py
 
   build:
     name: Build ${{ matrix.env }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        env: [wt32-sc01-plus]
+        env: [wt32-sc01-plus, wt32-sc01-plus-test]
     steps:
       - name: Checkout
         uses: actions/checkout@v4

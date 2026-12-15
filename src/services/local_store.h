@@ -48,11 +48,12 @@
 #define LS_UID_PACK_BYTES               16u
 #define LS_UID_CHARS_MAX                32u
 
-// Fixed record sizes in bytes. The state image is built from these
-// constants, so changing one changes the image as well.
-#define LS_VENDOR_RECORD_BYTES          224u
+// Fixed record sizes in bytes. Every record size divides the 4 KB state
+// piece, and every segment of the state image starts on a piece boundary,
+// so a change during a state write never tears a record across two pieces.
+#define LS_VENDOR_RECORD_BYTES          256u
 #define LS_FILAMENT_RECORD_BYTES        512u
-#define LS_SPOOL_RECORD_BYTES           600u
+#define LS_SPOOL_RECORD_BYTES           512u
 #define LS_FIELD_DEF_RECORD_BYTES       128u
 #define LS_ARCHIVE_INDEX_BYTES          56u
 #define LS_DELETE_MARK_BYTES            16u
@@ -80,18 +81,19 @@
 // Archive record embeds the spool together with its filament and vendor.
 #define LS_ARCHIVE_RECORD_BYTES         (LS_SPOOL_RECORD_BYTES + LS_FILAMENT_RECORD_BYTES + LS_VENDOR_RECORD_BYTES)
 
-// State image layout (512 KB on the card, unused tail is reserve).
+// State image layout (512 KB file on the card; the image is 114 pieces of
+// 4 KB, the rest of the file stays free).
 #define LS_STATE_HEADER_BYTES           64u
-#define LS_STATE_BYTES                  (LS_STATE_HEADER_BYTES \
-    + LS_MAX_VENDORS * LS_VENDOR_RECORD_BYTES \
-    + LS_MAX_FILAMENTS * LS_FILAMENT_RECORD_BYTES \
-    + LS_MAX_ACTIVE_SPOOLS * LS_SPOOL_RECORD_BYTES \
-    + LS_MAX_FIELD_DEFS * LS_FIELD_DEF_RECORD_BYTES \
-    + LS_DELETE_MARKS * LS_DELETE_MARK_BYTES \
-    + LS_CONSUMER_SLOTS * LS_CONSUMER_BYTES)
+#define LS_STATE_PIECE_BYTES            4096u
+#define LS_STATE_PIECES                 114u
+#define LS_STATE_BYTES                  (LS_STATE_PIECES * LS_STATE_PIECE_BYTES)
 
 static_assert(LS_FLASH_SECTORS == 16, "the flash buffer has 16 sectors");
+static_assert(LS_STATE_BYTES == 466944u, "the state image is 114 pieces");
 static_assert(LS_STATE_BYTES <= 512u * 1024u, "the state image fits 512 KB");
+static_assert(4096u % LS_VENDOR_RECORD_BYTES == 0 && 4096u % LS_FILAMENT_RECORD_BYTES == 0 &&
+              4096u % LS_SPOOL_RECORD_BYTES == 0 && 4096u % LS_FIELD_DEF_RECORD_BYTES == 0,
+              "records divide the state piece");
 
 enum LsStatus : uint8_t {
   LS_OK = 0,
@@ -106,6 +108,11 @@ enum LsStatus : uint8_t {
   LS_ERR_DUPLICATE = 9,
   LS_ERR_NOT_FOUND = 10,
   LS_ERR_COMMENT = 11,      // comment over 1024 characters or 4 KB UTF-8
+  LS_ERR_NO_CARD = 12,      // LS-02 / LS-01: card missing
+  LS_ERR_CARD_BAD = 13,     // LS-03: card cannot be mounted or files not created
+  LS_ERR_NO_STAND = 14,     // LS-06: neither state A nor B is valid
+  LS_ERR_BUSY = 15,         // LS-20: inventory still loading
+  LS_ERR_IO = 16,           // card or flash I/O failed
 };
 
 enum LsType : uint8_t {
@@ -354,6 +361,7 @@ struct LsStore {
   uint32_t seq;
   uint32_t marks_complete_from;
   uint32_t spool_number_max;
+  uint32_t buffer_base_seq;  // last buffer seq included before the state write started
   uint16_t marks_head;   // next mark to overwrite (oldest when full)
   uint16_t marks_count;  // marks in the ring, up to LS_DELETE_MARKS
   LsDeleteMark marks[LS_DELETE_MARKS];
@@ -398,6 +406,12 @@ LsStatus lsStoreSetAck(LsStore* s, uint8_t slot, const char* name, uint32_t ack_
 size_t lsStateEncode(const LsStore* s, uint8_t* out, size_t out_size);
 LsStatus lsStateDecode(LsStore* s, const uint8_t* in, size_t in_len);
 
+// Piece-wise state access for P2 (4 KB pieces, head piece 0 written last).
+uint32_t lsStateCrc(const LsStore* s);
+bool lsStateEncodeSlice(const LsStore* s, uint32_t offset, uint8_t* out, uint32_t len);
+bool lsStateFillSlice(const LsStore* s, uint32_t offset, uint8_t* out, uint32_t len);
+bool lsStateApplySlice(LsStore* s, uint32_t offset, const uint8_t* in, uint32_t len);
+
 // ------------------------------------------------------------
 //  Archive (N-13)
 // ------------------------------------------------------------
@@ -411,7 +425,7 @@ struct LsArchiveIndexEntry {
   uint8_t tags[LS_MAX_TAGS_PER_SPOOL][LS_UID_PACK_BYTES];
   uint8_t reserved[5];
 };
-static_assert(sizeof(LsArchiveIndexEntry) <= LS_ARCHIVE_INDEX_BYTES, "archive index entry fits its slot");
+static_assert(sizeof(LsArchiveIndexEntry) == LS_ARCHIVE_INDEX_BYTES, "archive index entry is exactly its slot");
 
 // PSRAM only (about 112 KB), see LsStore above.
 struct LsArchiveIndex {

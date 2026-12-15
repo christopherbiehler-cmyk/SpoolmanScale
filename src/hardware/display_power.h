@@ -23,3 +23,7 @@ void displayPowerSleepNow();
 // at least ms milliseconds. False while the display is at full brightness,
 // so a scale whose dimming is switched off never counts as idle here.
 bool displayIdleFor(uint32_t ms);
+
+// No touch or weight activity for at least ms milliseconds, whatever the
+// brightness: the quiet moment of the local storage state write (N-11).
+bool displayQuietFor(uint32_t ms);

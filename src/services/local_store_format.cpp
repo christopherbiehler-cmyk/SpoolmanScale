@@ -32,6 +32,12 @@ uint32_t lsCrc32Parts(const uint8_t* a, size_t alen, const uint8_t* b, size_t bl
   return ~c;
 }
 
+uint32_t lsCrc32Begin(void) { return 0xFFFFFFFFu; }
+uint32_t lsCrc32Add(uint32_t state, const void* data, size_t len) {
+  return crcUpdate(state, (const uint8_t*)data, len);
+}
+uint32_t lsCrc32End(uint32_t state) { return ~state; }
+
 // ------------------------------------------------------------
 //  UTF-8 and comments
 // ------------------------------------------------------------

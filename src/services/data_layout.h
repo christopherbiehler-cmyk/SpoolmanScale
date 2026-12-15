@@ -39,6 +39,9 @@
 #define DATA_CLIMATE_TODAY_BYTES     (4UL * 1024UL)
 // Everything above is free up to the logos at the end.
 #define DATA_FIXED_END               (DATA_CLIMATE_TODAY_OFFSET + DATA_CLIMATE_TODAY_BYTES)
+// Local inventory flash journal (P2): 0xA1000..0xB1000, 64 KB = 16 sectors.
+#define DATA_LOCAL_BUFFER_OFFSET     0xA1000UL
+#define DATA_LOCAL_BUFFER_BYTES      (64UL * 1024UL)
 #define DATA_LABEL_LOGO_BYTES        (256UL * 1024UL)
 #define DATA_LABEL_LOGO_OFFSET       (DATA_PARTITION_MIN_BYTES - DATA_LABEL_LOGO_BYTES)
 
@@ -63,6 +66,10 @@ static_assert(DATA_FILAMENT_INDEX_OFFSET + DATA_FILAMENT_INDEX_BYTES <= DATA_CLI
 static_assert(DATA_CLIMATE_DAYS_OFFSET + DATA_CLIMATE_DAYS_BYTES <= DATA_CLIMATE_TODAY_OFFSET,
               "climate days run into the day being collected");
 static_assert(DATA_REGION_OK(DATA_LABEL_LOGO_OFFSET, DATA_LABEL_LOGO_BYTES), "label logos on sectors");
+static_assert(DATA_REGION_OK(DATA_LOCAL_BUFFER_OFFSET, DATA_LOCAL_BUFFER_BYTES), "local buffer on sectors");
+static_assert(DATA_FIXED_END <= DATA_LOCAL_BUFFER_OFFSET, "the fixed regions run into the local buffer");
+static_assert(DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES <= DATA_LABEL_LOGO_OFFSET,
+              "the local buffer runs into the label logos");
 static_assert(DATA_FIXED_END <= DATA_LABEL_LOGO_OFFSET, "the fixed regions run into the label logos");
 static_assert(DATA_LABEL_LOGO_OFFSET + DATA_LABEL_LOGO_BYTES <= DATA_PARTITION_MIN_BYTES,
               "the label logos outgrow the data partition");

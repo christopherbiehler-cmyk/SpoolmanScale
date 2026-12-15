@@ -32,14 +32,23 @@
 #define LS_ST_OFF_COUNT        26u
 #define LS_ST_OFF_SPOOLMAX     28u
 #define LS_ST_OFF_CRC          32u
+#define LS_ST_OFF_BASE         36u
 #define LS_ST_DATA             64u
-#define LS_ST_OFF_VENDORS      LS_ST_DATA
-#define LS_ST_OFF_FILAMENTS    (LS_ST_OFF_VENDORS + LS_MAX_VENDORS * LS_VENDOR_RECORD_BYTES)
-#define LS_ST_OFF_SPOOLS       (LS_ST_OFF_FILAMENTS + LS_MAX_FILAMENTS * LS_FILAMENT_RECORD_BYTES)
-#define LS_ST_OFF_FIELDDEFS    (LS_ST_OFF_SPOOLS + LS_MAX_ACTIVE_SPOOLS * LS_SPOOL_RECORD_BYTES)
-#define LS_ST_OFF_MARKS        (LS_ST_OFF_FIELDDEFS + LS_MAX_FIELD_DEFS * LS_FIELD_DEF_RECORD_BYTES)
-#define LS_ST_OFF_CONSUMERS    (LS_ST_OFF_MARKS + LS_DELETE_MARKS * LS_DELETE_MARK_BYTES)
-#define LS_ST_END              (LS_ST_OFF_CONSUMERS + LS_CONSUMER_SLOTS * LS_CONSUMER_BYTES)
+// Every segment starts on a 4 KB piece boundary; the gaps between the data
+// size and the next segment are zero padding (each record stays in one piece).
+#define LS_ST_VENDOR_BYTES     (LS_MAX_VENDORS * LS_VENDOR_RECORD_BYTES)
+#define LS_ST_FILAMENT_BYTES   (LS_MAX_FILAMENTS * LS_FILAMENT_RECORD_BYTES)
+#define LS_ST_SPOOL_BYTES      (LS_MAX_ACTIVE_SPOOLS * LS_SPOOL_RECORD_BYTES)
+#define LS_ST_FIELD_BYTES      (LS_MAX_FIELD_DEFS * LS_FIELD_DEF_RECORD_BYTES)
+#define LS_ST_MARK_BYTES       (LS_DELETE_MARKS * LS_DELETE_MARK_BYTES)
+#define LS_ST_CONSUMER_BYTES   (LS_CONSUMER_SLOTS * LS_CONSUMER_BYTES)
+#define LS_ST_OFF_VENDORS      4096u
+#define LS_ST_OFF_FILAMENTS    32768u
+#define LS_ST_OFF_SPOOLS       237568u
+#define LS_ST_OFF_FIELDDEFS    442368u
+#define LS_ST_OFF_MARKS        446464u
+#define LS_ST_OFF_CONSUMERS    462848u
+#define LS_ST_END              466944u
 static_assert(LS_ST_END == LS_STATE_BYTES, "state layout matches LS_STATE_BYTES");
 
 // Field ids carried inside an LS_ENTRY_FIELDS payload.
@@ -177,6 +186,9 @@ static inline void lsRStr(LsR* r, char* out, size_t field_size) {
 }
 
 uint32_t lsCrc32Parts(const uint8_t* a, size_t alen, const uint8_t* b, size_t blen);
+uint32_t lsCrc32Begin(void);
+uint32_t lsCrc32Add(uint32_t state, const void* data, size_t len);
+uint32_t lsCrc32End(uint32_t state);
 void lsExtraWrite(LsW* w, const LsExtra& e);
 void lsExtraRead(LsR* r, LsExtra& e);
 

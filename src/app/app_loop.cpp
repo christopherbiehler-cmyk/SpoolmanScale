@@ -38,6 +38,7 @@
 #include "hardware/scale_state.h"
 #include "hardware/sd_logger.h"
 #include "hardware/flash_log.h"
+#include "hardware/local_storage_hw.h"
 #include "services/nfc_reset.h"
 #include "ui/reboot_popup.h"
 #include "ui/settings_refresh.h"
@@ -716,6 +717,9 @@ void appLoop() {
   // waits for one, and carries out a clear a sector at a time.
   perfSection("flashlog");
   flashLogTick();
+  // Local inventory storage: one step of a background load or stand write,
+  // and at most one journal sector erase in a calm pass (P2).
+  localStorageTick();
   perfSection("jobs");
   webJobsTick();
   // Gives the kept spool list back once it is too old or was called off. Two
