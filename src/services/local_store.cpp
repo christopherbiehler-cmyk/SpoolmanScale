@@ -492,6 +492,7 @@ LsStatus lsStoreDeleteRecord(LsStore* s, uint8_t target, uint32_t id, uint32_t s
   lsRecordKey(rec, key);
   memset(rec, 0, rec_size);
   markAdd(s, target, key, seq);
+  if (seq > s->seq) s->seq = seq;
   return LS_OK;
 }
 

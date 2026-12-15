@@ -35,6 +35,7 @@ int main() {
   assert(lsStoreAddSpool(&g_store, spool(1, key1)) == LS_OK);
   assert(lsStoreDeleteRecord(&g_store, LS_TYPE_SPOOL, 1, 1) == LS_OK);
   assert(g_store.marks_count == 1);
+  assert(g_store.seq == 1);  // a direct delete moves seq as well
   assert(g_store.marks[0].type == LS_TYPE_SPOOL && g_store.marks[0].seq == 1);
   assert(strncmp(g_store.marks[0].ss_key, key1, LS_KEY_CHARS) == 0);
   // Replaying the same delete does not add a second mark.

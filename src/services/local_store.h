@@ -347,6 +347,8 @@ struct LsConsumer {
   uint32_t reserved;
 };
 
+// Large working structures: P2 puts these in PSRAM, never on the stack
+// and never as a static object in internal RAM (3.0 point 6).
 struct LsStore {
   char inventory_id[LS_INV_ID_CHARS + 1u];
   uint32_t seq;
@@ -411,6 +413,7 @@ struct LsArchiveIndexEntry {
 };
 static_assert(sizeof(LsArchiveIndexEntry) <= LS_ARCHIVE_INDEX_BYTES, "archive index entry fits its slot");
 
+// PSRAM only (about 112 KB), see LsStore above.
 struct LsArchiveIndex {
   uint32_t count;
   LsArchiveIndexEntry entries[LS_MAX_ARCHIVE_SPOOLS];
@@ -447,6 +450,9 @@ struct LsFlashEntryRef {
   uint32_t len;
 };
 
+// RAM model of the flash ring for the host tests. On the device P2 calls
+// lsFlashAppend only in a calm loop pass and paces sector erases (one per
+// loop pass, 54 ms each); the RAM model is not bit-accurate to NOR flash.
 void lsFlashEraseAll(LsFlashBuffer* b, uint8_t* mem);
 LsStatus lsFlashResume(LsFlashBuffer* b, uint8_t* mem);
 LsStatus lsFlashAppend(LsFlashBuffer* b, const uint8_t* entry, size_t len);
