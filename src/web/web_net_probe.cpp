@@ -4,6 +4,7 @@
 
 #include "services/backend.h"
 #include "services/backend_http.h"
+#include "services/backend_profiles.h"
 #include "web/web_access.h"
 #include "web/web_jobs.h"
 #include "web/web_shell.h"
@@ -112,6 +113,12 @@ void netProbeRoutes(WebServer& srv) {
         srv.send(200, "application/json", reply);
         return;
       }
+    }
+    // The local inventory has no server to probe (its base is a pseudo
+    // address served on the scale itself).
+    if (backendProfileId() == BP_LOCAL) {
+      srv.send(400, "application/json", "{\"error\":\"no server in the local inventory\"}");
+      return;
     }
     const char* url = backendBaseUrl();
     if (strlen(url) <= 7) {   // no longer than "http://"

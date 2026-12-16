@@ -8,6 +8,7 @@
 #include "hardware/sd_logger.h"
 #include "services/backend.h"
 #include "services/backend_api.h"
+#include "services/backend_profiles.h"
 #include "services/text_util.h"
 
 // A setting changed on the server reaches the labels within this, without a
@@ -51,7 +52,10 @@ const char* labelLinkBase() {
 }
 
 bool labelLinkDue() {
-  if (backendIsFilaMan() || strlen(backendBaseUrl()) < LABEL_LINK_MIN_BASE) return false;
+  // The local inventory has no server setting to ask for (its base is the
+  // scale's own address, set in PR 5); the label carries no QR until then.
+  if (backendIsFilaMan() || backendProfileId() == BP_LOCAL ||
+      strlen(backendBaseUrl()) < LABEL_LINK_MIN_BASE) return false;
   if (!s_known || s_gen != backendGeneration()) return true;
   return millis() - s_asked_ms >= LABEL_LINK_TTL_MS;
 }
