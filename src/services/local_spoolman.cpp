@@ -47,43 +47,44 @@ static float bodyNum(const uint8_t* body, size_t len, const char* key, bool* pre
   return (float)atof(colon + 1);
 }
 
-static bool bodyStr(const uint8_t* body, size_t len, const char* key, char* out, size_t out_size) {
-  out[0] = '\0';
+// Skips blanks after the colon of the value that follows key.
+static const char* bodyValue(const uint8_t* body, size_t len, const char* key, const char** end_out) {
   char pat[48];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
   const char* s = (const char*)body;
   const char* end = s + len;
   const char* k = strstr(s, pat);
-  if (!k) return false;
+  if (!k) return nullptr;
   const char* colon = strchr(k + strlen(pat), ':');
-  if (!colon || colon >= end) return false;
-  const char* q = strchr(colon, '"');
-  if (!q || q >= end) return false;
-  const char* q2 = strchr(q + 1, '"');
-  if (!q2 || q2 >= end) return false;
-  size_t n = (size_t)(q2 - q - 1);
+  if (!colon || colon >= end) return nullptr;
+  const char* v = colon + 1;
+  while (v < end && (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')) v++;
+  if (end_out) *end_out = end;
+  return v < end ? v : nullptr;
+}
+
+static bool bodyStr(const uint8_t* body, size_t len, const char* key, char* out, size_t out_size) {
+  out[0] = '\0';
+  const char* end = nullptr;
+  const char* v = bodyValue(body, len, key, &end);
+  // Only a JSON string value counts; null, a number or true/false is not one.
+  if (!v || *v != '"') return false;
+  const char* q2 = (const char*)memchr(v + 1, '"', (size_t)(end - (v + 1)));
+  if (!q2) return false;
+  size_t n = (size_t)(q2 - (v + 1));
   if (n >= out_size) n = out_size - 1;
-  memcpy(out, q + 1, n);
+  memcpy(out, v + 1, n);
   out[n] = '\0';
   return true;
 }
 
 static bool bodyBool(const uint8_t* body, size_t len, const char* key, bool* out) {
-  char h[8];
-  if (!bodyStr(body, len, key, h, sizeof(h))) {
-    // "archived": true
-    char pat[48];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* s = (const char*)body;
-    const char* k = strstr(s, pat);
-    if (!k) return false;
-    const char* colon = strchr(k + strlen(pat), ':');
-    if (!colon) return false;
-    *out = strstr(colon, "true") != nullptr;
-    return true;
-  }
-  *out = strcmp(h, "true") == 0 || strcmp(h, "1") == 0;
-  return true;
+  const char* end = nullptr;
+  const char* v = bodyValue(body, len, key, &end);
+  if (!v) return false;
+  if ((size_t)(end - v) >= 4 && strncmp(v, "true", 4) == 0) { *out = true; return true; }
+  if ((size_t)(end - v) >= 5 && strncmp(v, "false", 5) == 0) { *out = false; return true; }
+  return false;
 }
 
 static bool bodyRevSeq(const uint8_t* body, size_t len, uint32_t* out) {

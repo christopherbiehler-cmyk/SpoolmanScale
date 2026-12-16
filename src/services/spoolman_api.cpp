@@ -35,8 +35,9 @@ static bool hasBaseUrl(const char* base_url) {
 
 // The local profile weiche: requests to BP_LOCAL_URL are answered by the
 // on-scale Spoolman emulator instead of HTTP. The response buffer lives in
-// PSRAM (a list answer is far below it: the picker shows at most 50 spools).
-#define LS_LOCAL_BUF_SIZE 98304u
+// PSRAM: 384 KB holds a full list of 400 spools with embedded filament and
+// vendor (a picker answer of 50 spools is far below it).
+#define LS_LOCAL_BUF_SIZE 393216u
 
 static char* s_local_buf = nullptr;
 

@@ -78,7 +78,11 @@ bool    backendProfileIsOnline() { return s_profile == BP_OTHER || s_profile == 
 
 bool backendProfileIsPartner(uint8_t id) {
   const BackendProfile &p = backendProfile(id);
-  return p.fixed_url[0] && p.name;
+  // Only an online service with an http(s) address is a partner; the local
+  // inventory's pseudo address (local://) is not.
+  if (!p.name || !p.fixed_url[0]) return false;
+  return strncasecmp(p.fixed_url, "https://", 8) == 0 ||
+         strncasecmp(p.fixed_url, "http://", 7) == 0;
 }
 
 const char* backendProfileNameOf(uint8_t id) {
