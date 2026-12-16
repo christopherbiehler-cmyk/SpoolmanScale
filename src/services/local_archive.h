@@ -1,0 +1,18 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "services/local_export.h"
+#include "services/local_storage.h"
+
+// Archive operations of the local inventory (P5, N-13): archiving moves a
+// spool into the archive file and index (2000 slots), restoring brings it
+// back, and deleting removes it from the archive. Runs on the loop task with
+// the storage lock held by the caller (or not, as noted).
+// op: 1 archive, 2 restore, 3 delete archived. Writes a JSON answer into out
+// and returns the HTTP status.
+bool lsBodyArchived(const uint8_t* body, size_t len, bool* want);
+int lsArchiveOp(LsStorage* dev, uint32_t id, uint8_t op, char* out, size_t n);
+// Export callback: comma separated archived spool objects.
+bool lsArchiveExportJson(void* dev, LsExportSink sink, void* sink_ctx);

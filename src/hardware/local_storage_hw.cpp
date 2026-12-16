@@ -18,7 +18,9 @@
 #include "services/data_layout.h"
 #include "services/local_spoolman.h"
 #include "services/local_export.h"
+#include "services/local_archive.h"
 #include "services/local_import.h"
+#include "services/local_spoolman_json.h"
 #include "services/local_store_internal.h"
 #include "services/prefs_store.h"
 #include "web/web_access.h"
@@ -40,6 +42,14 @@ static char s_card_id[LS_INV_ID_CHARS + 1u] = "";
 #define LS_CAT_UP_BUF_BYTES 4096u
 static int s_cat_slot = -1;
 static bool s_cat_damaged = false;
+static volatile bool s_arch_req = false;
+static uint32_t s_arch_id = 0;
+static uint8_t s_arch_op = 0;  // 1 archive, 2 restore, 3 delete archived
+static char* s_arch_out = nullptr;
+static size_t s_arch_out_size = 0;
+static int s_arch_status = 500;
+static SemaphoreHandle_t s_arch_done = nullptr;
+static SemaphoreHandle_t s_arch_mtx = nullptr;
 static LsCatalogHdr s_cat_hdr = {};
 static bool s_cat_scanned = false;
 static volatile bool s_cat_req = false;
@@ -74,7 +84,6 @@ static uint32_t s_cat_up_fpos = 0;
 static uint32_t s_cat_up_woff = 0;
 static uint32_t s_cat_up_buflen = 0;
 static uint8_t* s_cat_up_buf = nullptr;
-// ---- esp_partition callbacks over the 64 KB journal region ----
 static bool hwFlashRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
   (void)ctx;
   if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
@@ -91,7 +100,6 @@ static bool hwFlashErase(void* ctx, uint32_t sector) {
   return esp_partition_erase_range(s_part, DATA_LOCAL_BUFFER_OFFSET + sector * LS_FLASH_SECTOR_BYTES,
                                    LS_FLASH_SECTOR_BYTES) == ESP_OK;
 }
-// ---- SD card callbacks (fixed size files, mode "r+") ----
 static bool hwDirEnsure(void* ctx, const char* path) {
   (void)ctx;
   if (SD.exists(path)) return true;
@@ -103,8 +111,6 @@ static bool hwFileExists(void* ctx, const char* path) {
 }
 static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
   (void)ctx;
-  // Only a file that does not exist is created, with FILE_WRITE; an existing
-  // inventory file is never opened that way (it would be cut to zero).
   if (SD.exists(path)) return false;
   if (!s_dev) return false;
   File f = SD.open(path, FILE_WRITE);
@@ -168,6 +174,9 @@ static bool allocStorage() {
   s_cat_done = xSemaphoreCreateBinary();
   s_cat_req_mtx = xSemaphoreCreateMutex();
   if (!s_cat_done || !s_cat_req_mtx) return false;
+  s_arch_done = xSemaphoreCreateBinary();
+  s_arch_mtx = xSemaphoreCreateMutex();
+  if (!s_arch_done || !s_arch_mtx) return false;
   s_store = (LsStore*)heap_caps_malloc(sizeof(LsStore), MALLOC_CAP_SPIRAM);
   s_arch = (LsArchiveIndex*)heap_caps_malloc(sizeof(LsArchiveIndex), MALLOC_CAP_SPIRAM);
   s_dev = (LsStorage*)heap_caps_malloc(sizeof(LsStorage), MALLOC_CAP_SPIRAM);
@@ -268,7 +277,6 @@ static bool catalogUploadHeader() {
   s_cat_up_h = h;
   return true;
 }
-
 static void catalogUploadData(const uint8_t* data, uint32_t len) {
   while (len > 0 && s_cat_up_active && !s_cat_up_failed) {
     if (!s_cat_up_hdr_ok) {
@@ -306,13 +314,11 @@ static void catalogUploadData(const uint8_t* data, uint32_t len) {
     len -= take;
   }
 }
-
 bool localCatalogUploadChunk(const uint8_t* data, uint32_t len) {
   if (!s_cat_up_active) return false;
   catalogUploadData(data, len);
   return !s_cat_up_failed;
 }
-
 bool localCatalogUploadEnd(bool aborted) {
   if (!s_cat_up_active) return false;
   catalogFlushUpload();
@@ -336,12 +342,10 @@ bool localCatalogUploadEnd(bool aborted) {
   if (!ok) logSD("Catalog: upload rejected, previous catalog stays");
   return ok;
 }
-
 static bool catHwRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
   (void)ctx;
   return localCatalogReadSync(off, buf, len);
 }
-
 bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
   if (!s_cat_req_mtx || !s_cat_done || s_cat_slot < 0) return false;
   if (xSemaphoreTake(s_cat_req_mtx, portMAX_DELAY) != pdTRUE) return false;
@@ -356,7 +360,6 @@ bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
   xSemaphoreGive(s_cat_req_mtx);
   return ok;
 }
-
 // ---- daily export slots (P5): export/slot_1 .. slot_7.json ----
 static uint8_t* s_exp_buf = nullptr;
 static uint32_t s_export_tried_ms = 0;
@@ -368,13 +371,11 @@ static uint8_t s_hist_head = 0;
 static uint8_t s_hist_count = 0;
 static uint8_t s_cur_source = LS_SOURCE_WEB;
 static void histDrain();
-
 struct ExpFileSink {
   File* f;
   uint32_t written;
   bool ok;
 };
-
 static bool expFileSink(void* ctx, const char* data, size_t len) {
   ExpFileSink* s = (ExpFileSink*)ctx;
   if (!s->ok || !s->f) return false;
@@ -383,7 +384,6 @@ static bool expFileSink(void* ctx, const char* data, size_t len) {
   s->written += (uint32_t)len;
   return true;
 }
-
 // Writes the export into a slot file (fixed size, rest spaces) and notes it.
 // Runs on the loop task; the caller holds no lock.
 static bool exportSlotNow() {
@@ -402,7 +402,7 @@ static bool exportSlotNow() {
   const uint32_t seq = st ? st->seq : 0;
   const time_t nowt = time(nullptr);
   const uint32_t stamp = nowt > 1000000000 ? (uint32_t)nowt : 0;
-  LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink, localExportHistory, nullptr };
+  LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink, localExportHistory, nullptr, lsArchiveExportJson, s_dev };
   const bool ok = st && lsExportWrite(st, eo);
   xSemaphoreGive(s_lock);
   // Pad the rest with spaces: valid JSON whitespace.
@@ -421,7 +421,6 @@ static bool exportSlotNow() {
   logSDf("Export: slot %u, %u bytes, seq %u", (unsigned)slot, (unsigned)sink.written, (unsigned)seq);
   return true;
 }
-
 static void maybeDailyExport(bool calm) {
   if (!calm || !s_inited || !s_dev || !s_lock) return;
   if ((uint32_t)(millis() - s_export_tried_ms) < 60000u && s_export_tried_ms != 0) return;
@@ -446,7 +445,6 @@ static void maybeDailyExport(bool calm) {
   s_export_tried_ms = millis() ? millis() : 1;
   if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
 }
-
 bool localStorageTestCorruptCatalog() {
   if (!s_inited || !s_io.file_write || !s_io.file_exists) return false;
   const int slot = s_cat_slot >= 0 ? s_cat_slot : 0;
@@ -454,10 +452,10 @@ bool localStorageTestCorruptCatalog() {
   uint8_t bad[8] = { 0 };
   if (!s_io.file_write(s_io.ctx, catalogPath(slot), 0, bad, sizeof(bad))) return false;
   localCatalogRefresh();
+
   logSD("Catalog: header corrupted by test route");
   return true;
 }
-
 LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size) {
   if (err && err_size) err[0] = '\0';
   if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
@@ -469,7 +467,8 @@ LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_
     return LS_ERR_BUSY;
   }
   LsStore* ns = nullptr;
-  const LsStatus st = localImportFromJson(json, len, &ns, err, err_size);
+  LsImportIn in = { json, len, s_dev, err, err_size };
+  const LsStatus st = localImportFromJson(in, &ns);
   if (st == LS_OK && !lsStorageImportBegin(s_dev, ns)) {
     heap_caps_free(ns);
     localInventoryUnlock();
@@ -483,7 +482,6 @@ LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_
   localInventoryUnlock();
   return st;
 }
-
 void localInventoryPrepareOta() {
   if (!s_inited || !s_dev || !s_lock) return;
   (void)exportSlotNow();
@@ -502,13 +500,11 @@ void localInventoryPrepareOta() {
   }
   logSD("Local inventory: fresh stand and export slot before OTA");
 }
-
 static LocalStorageState mapBootStatus(LsStatus st) {
   if (st == LS_OK) return LS_ACT_DONE;
   if (st == LS_ERR_NO_CARD) return LS_ACT_NO_CARD;
   return LS_ACT_ERROR;
 }
-
 // Boots the card's inventory under the id kept in NVS (or, when adopting,
 // under the id found on the card).
 static LocalStorageState bootOwned(const char* id) {
@@ -519,7 +515,6 @@ static LocalStorageState bootOwned(const char* id) {
   s_cat_scanned = false;
   return mapBootStatus(st);
 }
-
 // The activation step, run from the loop (tick), never from an event handler.
 static void runActivate() {
   if (!sd_available) { s_act_state = LS_ACT_NO_CARD; return; }
@@ -547,7 +542,6 @@ static void runActivate() {
   prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
   s_act_state = LS_ACT_DONE;
 }
-
 static bool doSetup() {
   if (s_inited && s_dev) return true;
   if (!allocStorage()) return false;
@@ -568,7 +562,6 @@ static bool doSetup() {
   s_inited = (st == LS_OK);
   return s_inited;
 }
-
 bool localStorageReady() { return s_inited; }
 LocalStorageState localStorageState() { return s_act_state; }
 uint32_t localStorageFoundCount() { return s_found_count; }
@@ -580,7 +573,6 @@ void localStorageRequestActivate() {
 }
 void localStorageAdopt(bool yes) { s_act_req = yes ? 2 : 3; }
 void localStorageForgetId() { prefsRemoveKey(LS_NVS_INV_ID); }
-
 void localStorageTick() {
   // Catalog block request from a worker: the card read runs here, on the loop.
   if (s_cat_req && s_io.file_read) {
@@ -591,6 +583,11 @@ void localStorageTick() {
     s_cat_req_res = ok ? len : 0;
     s_cat_req = false;
     xSemaphoreGive(s_cat_done);
+  }
+  if (s_arch_req) {
+    s_arch_status = lsArchiveOp(s_dev, s_arch_id, s_arch_op, s_arch_out, s_arch_out_size);
+    s_arch_req = false;
+    xSemaphoreGive(s_arch_done);
   }
   if (s_inited && !s_cat_scanned) {
     s_cat_scanned = true;
@@ -669,13 +666,11 @@ void localStorageTick() {
   if (done) maybeDailyExport(calm);
   histDrain();
 }
-
 bool localStorageSleepReady() {
   if (s_pending) return false;
   if (!s_inited || !s_dev) return true;
   return s_dev->wr_phase == LS_WR_IDLE && !s_dev->loading && s_dev->import_store == nullptr;
 }
-
 LsStatus localStorageAppendEntry(const uint8_t* entry, size_t len) {
   if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
   xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -684,7 +679,6 @@ LsStatus localStorageAppendEntry(const uint8_t* entry, size_t len) {
   xSemaphoreGive(s_lock);
   return st;
 }
-
 bool localStorageTestRequestSetup() {
   if (s_pending == 0) s_pending = 1;
   return true;
@@ -693,20 +687,17 @@ bool localStorageTestRequestNew() {
   if (s_pending == 0) s_pending = 3;
   return true;
 }
-
 bool localStorageTestRequestState() {
   if (!s_inited || !s_dev) return false;
   if (s_pending == 0) s_pending = 2;
   return true;
 }
-
 static void histQueue(const LsHistoryEvent& e) {
   if (s_hist_count >= HIST_Q_MAX) return;
   const uint8_t idx = (uint8_t)((s_hist_head + s_hist_count) % HIST_Q_MAX);
   s_hist_q[idx] = e;
   s_hist_count++;
 }
-
 static void histNoteSpoolPatch(const LsEntryView& view) {
   const uint8_t* p = view.payload;
   if (!p || view.payload_len < 7 || p[0] != LS_TYPE_SPOOL) return;
@@ -744,7 +735,6 @@ static void histNoteSpoolPatch(const LsEntryView& view) {
     pos += len;
   }
 }
-
 static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
   (void)ctx;
   if (!s_dev) return false;
@@ -756,7 +746,6 @@ static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
   if (st == LS_OK) st = lsStoreApplyEntry(s_dev->store, entry, len);
   return st == LS_OK;
 }
-
 bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx) {
   (void)ctx;
   const uint32_t total = localInventoryHistoryUsed() / LS_HISTORY_EVENT_BYTES;
@@ -777,7 +766,6 @@ bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx) {
   }
   return true;
 }
-
 static void histDrain() {
   if (!s_inited || !s_dev) return;
   while (s_hist_count > 0) {
@@ -790,11 +778,9 @@ static void histDrain() {
     if (!ok) { logSD("History: append failed, file full"); break; }
   }
 }
-
 uint32_t localInventoryHistoryUsed() {
   return (s_inited && s_dev) ? s_dev->hist_used : 0;
 }
-
 bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out) {
   if (!out || !s_inited || !s_dev || !s_io.file_read) return false;
   const uint32_t off = index * LS_HISTORY_EVENT_BYTES;
@@ -805,9 +791,38 @@ bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out) {
   if (!s_io.file_read(s_io.ctx, pth, off, buf, sizeof(buf))) return false;
   return lsHistoryDecode(buf, sizeof(buf), *out) == LS_OK;
 }
-
+static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* status) {
+  if (!s_arch_mtx || !s_arch_done) return false;
+  xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
+  (void)xSemaphoreTake(s_arch_done, 0);
+  s_arch_id = id; s_arch_op = op; s_arch_out = out; s_arch_out_size = n;
+  s_arch_status = 500; s_arch_req = true;
+  (void)xSemaphoreTake(s_arch_done, portMAX_DELAY);
+  *status = s_arch_status;
+  xSemaphoreGive(s_arch_mtx);
+  return true;
+}
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status) {
   if (!s_inited || !s_dev || !s_lock || !status) return false;
+  // Archive operations touch the card: let the loop carry them out.
+  if (req.method && req.path) {
+    const bool single = !strncmp(req.path, "/api/v1/spool/", 14) && !strchr(req.path + 14, '/');
+    if (single && strcmp(req.method, "PATCH") == 0) {
+      bool want = false;
+      if (lsBodyArchived(req.body, req.body_len, &want)) {
+        const uint32_t id = (uint32_t)atol(req.path + 14);
+        if (id && archRequestSync(id, want ? 1 : 2, out, out_size, status)) return true;
+      }
+    }
+    if (single && strcmp(req.method, "DELETE") == 0) {
+      const uint32_t id = (uint32_t)atol(req.path + 14);
+      bool active = false;
+      xSemaphoreTake(s_lock, portMAX_DELAY);
+      active = lsStoreFindSpoolById(s_dev->store, id) >= 0;
+      xSemaphoreGive(s_lock);
+      if (!active && id && archRequestSync(id, 3, out, out_size, status)) return true;
+    }
+  }
   xSemaphoreTake(s_lock, portMAX_DELAY);
   LsCatalogIo cio = { nullptr, nullptr, 0 };
   if (s_cat_slot >= 0 || s_cat_damaged) {
@@ -832,7 +847,6 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   *status = code;
   return true;
 }
-
 size_t localInventoryBaseUrl(char* out, size_t n) {
   if (!out || n < 8) return 0;
   out[0] = '\0';
@@ -851,7 +865,6 @@ size_t localInventoryBaseUrl(char* out, size_t n) {
   snprintf(out, n, "http://%s", ip.toString().c_str());
   return strlen(out);
 }
-
 void localInventoryLock() {
   if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
 }
@@ -880,6 +893,7 @@ LocalStatusInfo localInventoryStatus() {
   const uint32_t cap = LS_FLASH_SECTORS * LS_FLASH_SECTOR_BYTES;
   info.buffer_pct = cap ? (uint8_t)((used * 100u) / cap) : 0;
   info.hist_used = s_dev->hist_used;
+  info.archive_count = s_dev->archive ? s_dev->archive->count : 0;
   info.error_count = 0;
   for (uint8_t k = 0; k < s_err_count && k < 5; k++) {
     const uint8_t idx = (uint8_t)((s_err_head + 5u - 1u - k) % 5u);
@@ -890,7 +904,6 @@ LocalStatusInfo localInventoryStatus() {
   xSemaphoreGive(s_lock);
   return info;
 }
-
 bool localInventorySetAck(uint32_t seq, const char* name) {
   if (!s_inited || !s_dev || !s_lock) return false;
   xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -920,7 +933,6 @@ bool localInventorySetAck(uint32_t seq, const char* name) {
   xSemaphoreGive(s_lock);
   return ok;
 }
-
 int32_t localStorageActiveSpoolCount() {
   if (!s_inited || !s_dev || !s_lock) return -1;
   xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -933,7 +945,6 @@ int32_t localStorageActiveSpoolCount() {
   xSemaphoreGive(s_lock);
   return count;
 }
-
 int32_t localStorageWitnessSpoolId() {
   if (!s_inited || !s_dev || !s_lock) return 0;
   xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -947,7 +958,6 @@ int32_t localStorageWitnessSpoolId() {
   xSemaphoreGive(s_lock);
   return max_id;
 }
-
 size_t localStorageTestJson(char* out, size_t n) {
   if (!out || n == 0) return 0;
   if (!s_inited || !s_dev || !s_lock) {

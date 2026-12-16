@@ -95,6 +95,7 @@ struct LocalStatusInfo {
   bool slot_valid[2];
   uint32_t slot_seq[2];
   uint8_t buffer_pct;
+  uint32_t archive_count;
   uint32_t hist_used;
   char errors[5][5];
   uint32_t error_times[5];

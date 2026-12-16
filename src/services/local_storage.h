@@ -198,6 +198,10 @@ LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
                              const LsFilamentRec& fil, const LsVendorRec& ven);
 LsStatus lsStorageArchiveRead(const LsStorage* dev, uint32_t slot, LsSpoolRec& spool,
                               LsFilamentRec& fil, LsVendorRec& ven);
+// Removes the archive entry at slot, moving the last record into the gap.
+LsStatus lsStorageArchiveRemove(LsStorage* dev, uint32_t slot);
+// Empties the archive index (new header with count 0; import).
+LsStatus lsStorageArchiveReset(LsStorage* dev);
 bool lsStorageHistoryAppend(LsStorage* dev, const LsHistoryEvent& e);
 bool lsStorageHistoryRollover(LsStorage* dev);
 uint32_t lsStorageHistoryUsed(const LsStorage* dev);

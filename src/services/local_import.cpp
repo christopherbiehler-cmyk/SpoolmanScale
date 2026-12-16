@@ -60,8 +60,12 @@ static void readExtra(LsExtra* ex, JsonObjectConst j, const char* own_key) {
   (void)own_key;
 }
 
-LsStatus localImportFromJson(const char* json, size_t len, LsStore** out_store,
-                             char* err, size_t err_size) {
+LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
+  const char* json = in.json;
+  const size_t len = in.len;
+  LsStorage* dev = in.dev;
+  char* err = in.err;
+  const size_t err_size = in.err_size;
   if (!json || !out_store) return LS_ERR_BAD_ARG;
   *out_store = nullptr;
   if (err && err_size) err[0] = '\0';
@@ -195,6 +199,93 @@ LsStatus localImportFromJson(const char* json, size_t len, LsStore** out_store,
     if (!fd.key[0]) { fail(err, err_size, "field.key", i); heap_caps_free(st); return LS_ERR_BAD_ARG; }
     if (lsStoreAddFieldDef(st, fd) != LS_OK) { fail(err, err_size, "field", i); heap_caps_free(st); return LS_ERR_LIMIT; }
     i++;
+  }
+  // Archived spools: written into the archive file and index (up to 2000).
+  JsonArrayConst archive = doc["archive"].as<JsonArrayConst>();
+  if (!archive.isNull()) {
+    if (!dev || archive.size() > LS_MAX_ARCHIVE_SPOOLS) {
+      if (err && err_size) snprintf(err, err_size, "archive");
+      heap_caps_free(st);
+      return LS_ERR_ARCHIVE_FULL;
+    }
+    if (lsStorageArchiveReset(dev) != LS_OK) {
+      if (err && err_size) snprintf(err, err_size, "archive reset");
+      heap_caps_free(st);
+      return LS_ERR_IO;
+    }
+    int ai = 0;
+    for (JsonObjectConst sj : archive) {
+      LsSpoolRec s = {};
+      LsFilamentRec fil = {};
+      LsVendorRec ven = {};
+      s.id = (uint32_t)(sj["id"] | 0);
+      if (!s.id) { fail(err, err_size, "archive.id", ai); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+      const char* key = sj["extra"]["ss_key"] | "";
+      if (key[0]) snprintf(s.ss_key, sizeof(s.ss_key), "%s", key);
+      else makeKey(sj["id"] | "", s.id * 43u + 17u, s.ss_key);
+      JsonObjectConst fj = sj["filament"].as<JsonObjectConst>();
+      fil.id = (uint32_t)(fj["id"] | 0);
+      if (fil.id) {
+        const char* fk = fj["extra"]["ss_key"] | "";
+        if (fk[0]) snprintf(fil.ss_key, sizeof(fil.ss_key), "%s", fk);
+        else makeKey(fj["name"] | "", fil.id * 47u + 19u, fil.ss_key);
+        snprintf(fil.name, sizeof(fil.name), "%s", fj["name"] | "");
+        snprintf(fil.material, sizeof(fil.material), "%s", fj["material"] | "");
+        snprintf(fil.article_number, sizeof(fil.article_number), "%s", fj["article_number"] | "");
+        snprintf(fil.external_id, sizeof(fil.external_id), "%s", fj["external_id"] | "");
+        snprintf(fil.color_hex, sizeof(fil.color_hex), "%s", fj["color_hex"] | "");
+        snprintf(fil.multi_color_hexes, sizeof(fil.multi_color_hexes), "%s", fj["multi_color_hexes"] | "");
+        snprintf(fil.multi_color_direction, sizeof(fil.multi_color_direction), "%s", fj["multi_color_direction"] | "");
+        fil.density = fj["density"] | 0.0f;
+        fil.diameter = fj["diameter"] | 1.75f;
+        if (fj["weight"].is<float>()) { fil.valid |= LS_FILV_WEIGHT; fil.weight = fj["weight"] | 0.0f; }
+        if (fj["spool_weight"].is<float>()) { fil.valid |= LS_FILV_SPOOL_WEIGHT; fil.spool_weight = fj["spool_weight"] | 0.0f; }
+        JsonObjectConst vj = fj["vendor"].as<JsonObjectConst>();
+        ven.id = (uint32_t)(vj["id"] | 0);
+        if (ven.id) {
+          const char* vk = vj["extra"]["ss_key"] | "";
+          if (vk[0]) snprintf(ven.ss_key, sizeof(ven.ss_key), "%s", vk);
+          else makeKey(vj["name"] | "", ven.id * 53u + 23u, ven.ss_key);
+          snprintf(ven.name, sizeof(ven.name), "%s", vj["name"] | "");
+          if (vj["empty_spool_weight"].is<float>()) {
+            ven.valid |= LS_VENV_EMPTY_SPOOL_WEIGHT;
+            ven.empty_spool_weight = vj["empty_spool_weight"] | 0.0f;
+          }
+        }
+        fil.vendor_id = ven.id;
+      }
+      s.filament_id = fil.id;
+      if (fil.id) s.valid |= LS_SPV_FILAMENT;
+      if (sj["remaining_weight"].is<float>()) { s.valid |= LS_SPV_REMAINING; s.remaining_weight = sj["remaining_weight"] | 0.0f; }
+      if (sj["initial_weight"].is<float>()) { s.valid |= LS_SPV_INITIAL; s.initial_weight = sj["initial_weight"] | 0.0f; }
+      if (sj["spool_weight"].is<float>()) { s.valid |= LS_SPV_SPOOL_WEIGHT; s.spool_weight = sj["spool_weight"] | 0.0f; }
+      s.registered = parseTime(sj["registered"] | ""); if (s.registered) s.valid |= LS_SPV_REGISTERED;
+      s.first_used = parseTime(sj["first_used"] | ""); if (s.first_used) s.valid |= LS_SPV_FIRST_USED;
+      s.last_used = parseTime(sj["last_used"] | ""); if (s.last_used) s.valid |= LS_SPV_LAST_USED;
+      s.archived = 1;
+      snprintf(s.location, sizeof(s.location), "%s", sj["location"] | "");
+      snprintf(s.lot_nr, sizeof(s.lot_nr), "%s", sj["lot_nr"] | "");
+      for (JsonObjectConst tj : sj["tags"].as<JsonArrayConst>()) {
+        if (s.tag_count >= LS_MAX_TAGS_PER_SPOOL) break;
+        const char* uid = tj["uid"] | "";
+        if (!uid[0]) continue;
+        snprintf(s.tags[s.tag_count].uid, sizeof(s.tags[s.tag_count].uid), "%s", uid);
+        s.tags[s.tag_count].format = strcmp(tj["format"] | "", "bambu") == 0 ? LS_TAGFMT_BAMBU : LS_TAGFMT_NTAG;
+        s.tag_count++;
+      }
+      const LsStatus ast = lsStorageArchiveAdd(dev, s, fil, ven);
+      if (ast == LS_ERR_ARCHIVE_FULL) {
+        if (err && err_size) snprintf(err, err_size, "archive.%d: full", ai + 1);
+        heap_caps_free(st);
+        return LS_ERR_ARCHIVE_FULL;
+      }
+      if (ast != LS_OK) {
+        fail(err, err_size, "archive", ai);
+        heap_caps_free(st);
+        return ast;
+      }
+      ai++;
+    }
   }
   *out_store = st;
   return LS_OK;

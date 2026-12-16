@@ -771,6 +771,43 @@ LsStatus lsStorageArchiveRead(const LsStorage* dev, uint32_t slot, LsSpoolRec& s
   return lsArchiveRecordDecode(rec, sizeof(rec), spool, fil, ven);
 }
 
+LsStatus lsStorageArchiveReset(LsStorage* dev) {
+  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
+  lsArchiveInit(dev->archive);
+  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
+  archiveIndexHeader(hdr, 0);
+  return dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr))
+         ? LS_OK : LS_ERR_IO;
+}
+
+LsStatus lsStorageArchiveRemove(LsStorage* dev, uint32_t slot) {
+  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
+  LsArchiveIndex* a = dev->archive;
+  if (slot >= a->count) return LS_ERR_BAD_ARG;
+  const uint32_t last = a->count - 1;
+  if (slot != last) {
+    uint8_t rec[LS_ARCHIVE_RECORD_BYTES];
+    if (!dev->io->file_read(dev->io->ctx, LS_PATH_ARCHIVE, last * LS_ARCHIVE_RECORD_BYTES,
+                            rec, LS_ARCHIVE_RECORD_BYTES))
+      return LS_ERR_IO;
+    if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE, slot * LS_ARCHIVE_RECORD_BYTES,
+                             rec, LS_ARCHIVE_RECORD_BYTES))
+      return LS_ERR_IO;
+  }
+  for (uint32_t i = slot; i < last; i++) a->entries[i] = a->entries[i + 1];
+  a->count = last;
+  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
+  archiveIndexHeader(hdr, a->count);
+  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr)))
+    return LS_ERR_IO;
+  if (slot < a->count &&
+      !dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX,
+                           LS_ARCHIVE_INDEX_HEADER_BYTES + slot * LS_ARCHIVE_INDEX_BYTES,
+                           (const uint8_t*)&a->entries[slot], LS_ARCHIVE_INDEX_BYTES))
+    return LS_ERR_IO;
+  return LS_OK;
+}
+
 bool lsStorageHistoryAppend(LsStorage* dev, const LsHistoryEvent& e) {
   if (!dev || !dev->io) return false;
   if (dev->hist_used + LS_HISTORY_EVENT_BYTES > LS_HISTORY_FILE_BYTES) return false;

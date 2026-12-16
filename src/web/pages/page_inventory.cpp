@@ -14,6 +14,7 @@
 #include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "services/backend_profiles.h"
+#include "services/local_archive.h"
 #include "services/local_export.h"
 #include "services/local_spoolman_json.h"
 #include "services/prefs_store.h"
@@ -71,6 +72,23 @@ static void streamSpools(WebServer& srv, const LsStore* st) {
     LsSpoolRec s;
     if (lsStoreGetSpool(st, (int)i, s) != LS_OK) continue;
     sendSpoolObj(srv, st, s, &first);
+  }
+  const LsArchiveIndex* arch = localInventoryArchive();
+  LsStorage* dev = localInventoryDev();
+  if (arch && dev) {
+    char* buf = pageBuf();
+    for (uint32_t i = 0; buf && i < arch->count; i++) {
+      LsSpoolRec sp; LsFilamentRec fil; LsVendorRec ven;
+      if (lsStorageArchiveRead(dev, i, sp, fil, ven) != LS_OK) continue;
+      Jw w;
+      jwInit(&w, buf, INV_PAGE_BUF);
+      sp.archived = 1;
+      jwSpool(&w, sp, fil.id ? &fil : nullptr, ven.id ? &ven : nullptr, nullptr);
+      if (!w.ok) continue;
+      if (!first) srv.sendContent(",");
+      first = false;
+      srv.sendContent(buf, w.pos);
+    }
   }
   srv.sendContent("]}");
   srv.sendContent("");
@@ -248,6 +266,7 @@ static String body() {
          "if(!IST.card)st+=' | no SD';"
          "if(IST.exslot)st+=' | export #'+IST.exslot+(IST.extime?' '+new Date(IST.extime*1000).toLocaleDateString():'');"
          "if(IST.standts)st+=' | '+IM.stand.replace('%s',new Date(IST.standts*1000).toLocaleString());"
+         "if(IST.archive)st+=' | arch '+IST.archive;"
          "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
          "$('iv-st').textContent=st;"
          "if(IV.length)ivDraw();});}"
@@ -453,7 +472,7 @@ static void routes(WebServer& srv) {
     const uint32_t stamp = now > 1000000000 ? (uint32_t)now : 0;
     srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
     srv.send(200, "application/json", "");
-    LsExportOut eo = { stamp, buf, INV_PAGE_BUF, webExportSink, &srv, localExportHistory, nullptr };
+    LsExportOut eo = { stamp, buf, INV_PAGE_BUF, webExportSink, &srv, localExportHistory, nullptr, lsArchiveExportJson, localInventoryDev() };
     const bool ok = buf && lsExportWrite(st, eo);
     if (!ok) srv.sendContent("{}");
     srv.sendContent("");
@@ -791,6 +810,7 @@ static void routes(WebServer& srv) {
     out += F(",\"exslot\":"); out += String((unsigned)prefsGetUChar("ls_export_slot", 0));
     out += F(",\"extime\":"); out += String((unsigned)prefsGetUInt("ls_export_time", 0));
     out += F(",\"standts\":"); out += String((unsigned)prefsGetUInt("ls_stand_ts", 0));
+    out += F(",\"archive\":"); out += String((unsigned)si.archive_count);
     out += F(",\"buf\":"); out += String((unsigned)si.buffer_pct);
     out += F(",\"errs\":[");
     for (uint8_t k = 0; k < si.error_count; k++) {
