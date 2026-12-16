@@ -406,8 +406,19 @@ def cmd_c3(args):
         lines.append("| %s | %d | %d | %s | %s | %s |" % (
             code, want, st, "ja" if got_code else "nein", "ja" if logged else "nein",
             "grün" if okay else "rot"))
-    lines += ["", "Hinweis: Die Fälle werden über die Testroute ausgelöst (Code, HTTP-Status, Logzeile); "
-              "die echte Störung am Kartenbus (LS-04/05/06) bleibt dem Gerätetest.", ""]
+    st_c, _ = dev.post("/api/local/test/corrupt_catalog")
+    st, body = dev.request("GET", "/api/v1/external/manufacturer")
+    try:
+        j = json.loads(body.decode("utf-8"))
+    except Exception:
+        j = {}
+    cat_ok = (st_c == 200 and st == 422 and j.get("code") == "LS-11")
+    lines.append("")
+    lines.append("Katalog beschädigt (echter Header-Schaden): %s (HTTP %d, code %s)" % (
+        "grün" if cat_ok else "rot", st, j.get("code")))
+    all_ok = all_ok and cat_ok
+    lines += ["", "Hinweis: LS-04/05/06/18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
+              "Logzeile); die echte Störung am Kartenbus (LS-04/05/06) bleibt dem Gerätetest.", ""]
     report = "\n".join(lines)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(report + "\n")

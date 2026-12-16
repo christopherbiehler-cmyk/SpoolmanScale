@@ -86,6 +86,12 @@ void localTestRoutes(WebServer& srv) {
     srv.send(202, "application/json", "{\"pending\":true}");
   });
 
+  srv.on("/api/local/test/corrupt_catalog", HTTP_POST, [&srv]() {
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
+    const bool ok = localStorageTestCorruptCatalog();
+    srv.send(ok ? 200 : 404, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+  });
+
   // C3: a fault is logged with its LS code and reported; the script checks the
   // code, the HTTP status and the log line.
   srv.on("/api/local/test/fault", HTTP_POST, [&srv]() {

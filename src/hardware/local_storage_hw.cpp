@@ -1,5 +1,4 @@
 #include "hardware/local_storage_hw.h"
-
 #include <Arduino.h>
 #include <SD.h>
 #include <WiFi.h>
@@ -12,7 +11,6 @@
 #include <stdio.h>
 #include <time.h>
 #include <string.h>
-
 #include "app/app_state.h"
 #include "hardware/display_power.h"
 #include "hardware/sd_logger.h"
@@ -24,7 +22,6 @@
 #include "services/local_store_internal.h"
 #include "services/prefs_store.h"
 #include "web/web_access.h"
-
 static const esp_partition_t* s_part = nullptr;
 static LsIo s_io;
 static LsStore* s_store = nullptr;
@@ -42,6 +39,7 @@ static char s_card_id[LS_INV_ID_CHARS + 1u] = "";
 #define LS_NVS_INV_ID "ls_inv_id"
 #define LS_CAT_UP_BUF_BYTES 4096u
 static int s_cat_slot = -1;
+static bool s_cat_damaged = false;
 static LsCatalogHdr s_cat_hdr = {};
 static bool s_cat_scanned = false;
 static volatile bool s_cat_req = false;
@@ -76,41 +74,33 @@ static uint32_t s_cat_up_fpos = 0;
 static uint32_t s_cat_up_woff = 0;
 static uint32_t s_cat_up_buflen = 0;
 static uint8_t* s_cat_up_buf = nullptr;
-
 // ---- esp_partition callbacks over the 64 KB journal region ----
-
 static bool hwFlashRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
   (void)ctx;
   if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
   return esp_partition_read(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
-
 static bool hwFlashWrite(void* ctx, uint32_t off, const uint8_t* buf, uint32_t len) {
   (void)ctx;
   if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
   return esp_partition_write(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
-
 static bool hwFlashErase(void* ctx, uint32_t sector) {
   (void)ctx;
   if (!s_part || sector >= LS_FLASH_SECTORS) return false;
   return esp_partition_erase_range(s_part, DATA_LOCAL_BUFFER_OFFSET + sector * LS_FLASH_SECTOR_BYTES,
                                    LS_FLASH_SECTOR_BYTES) == ESP_OK;
 }
-
 // ---- SD card callbacks (fixed size files, mode "r+") ----
-
 static bool hwDirEnsure(void* ctx, const char* path) {
   (void)ctx;
   if (SD.exists(path)) return true;
   return SD.mkdir(path);
 }
-
 static bool hwFileExists(void* ctx, const char* path) {
   (void)ctx;
   return SD.exists(path);
 }
-
 static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
   (void)ctx;
   // Only a file that does not exist is created, with FILE_WRITE; an existing
@@ -130,7 +120,6 @@ static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
   f.close();
   return ok;
 }
-
 static bool hwFileSize(void* ctx, const char* path, uint32_t* out) {
   (void)ctx;
   File f = SD.open(path, "r+");
@@ -139,7 +128,6 @@ static bool hwFileSize(void* ctx, const char* path, uint32_t* out) {
   f.close();
   return true;
 }
-
 static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len) {
   (void)ctx;
   File f = SD.open(path, "r+");
@@ -148,7 +136,6 @@ static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, 
   f.close();
   return ok;
 }
-
 static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len) {
   (void)ctx;
   File f = SD.open(path, "r+");
@@ -157,7 +144,6 @@ static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t
   f.close();
   return ok;
 }
-
 static bool initIo() {
   s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
   if (!s_part) return false;
@@ -175,7 +161,6 @@ static bool initIo() {
   s_io.card_present = sd_available;
   return true;
 }
-
 static bool allocStorage() {
   if (s_store) return true;
   s_lock = xSemaphoreCreateMutex();
@@ -192,7 +177,6 @@ static bool allocStorage() {
   memset(s_dev, 0, sizeof(LsStorage));
   return true;
 }
-
 static void readCardInventoryId(char* out, size_t n) {
   out[0] = '\0';
   for (uint8_t slot = 0; slot < 2 && !out[0]; slot++) {
@@ -208,7 +192,6 @@ static void readCardInventoryId(char* out, size_t n) {
   }
   (void)n;
 }
-
 // Reads the spool count hint from info.json on the card (0 when unreadable).
 static uint32_t readCardCount() {
   uint8_t buf[LS_INFO_FILE_BYTES];
@@ -219,15 +202,18 @@ static uint32_t readCardCount() {
   if (!p) return 0;
   return (uint32_t)strtoul(p + 9, nullptr, 10);
 }
-
 static const char* catalogPath(int slot) {
   return slot == 0 ? LS_PATH_CATALOG_A : LS_PATH_CATALOG_B;
 }
-
 void localCatalogRefresh() {
   s_cat_slot = -1;
+  s_cat_damaged = false;
   memset(&s_cat_hdr, 0, sizeof(s_cat_hdr));
   if (!s_io.file_read) return;
+  bool any = false;
+  for (int i = 0; i < 2; i++) {
+    if (s_io.file_exists && s_io.file_exists(s_io.ctx, catalogPath(i))) any = true;
+  }
   for (int i = 0; i < 2; i++) {
     uint8_t hdr[LS_CATALOG_HEADER_BYTES];
     if (!s_io.file_read(s_io.ctx, catalogPath(i), 0, hdr, sizeof(hdr))) continue;
@@ -238,8 +224,8 @@ void localCatalogRefresh() {
       s_cat_hdr = h;
     }
   }
+  if (s_cat_slot < 0 && any) s_cat_damaged = true;
 }
-
 LocalCatalogInfo localCatalogInfo() {
   LocalCatalogInfo info = {};
   if (s_cat_slot < 0) return info;
@@ -250,7 +236,6 @@ LocalCatalogInfo localCatalogInfo() {
   info.payload_crc = s_cat_hdr.payload_crc;
   return info;
 }
-
 static void catalogFlushUpload() {
   if (!s_cat_up_buflen || s_cat_up_failed) return;
   if (!s_io.file_write(s_io.ctx, catalogPath(s_cat_up_slot), s_cat_up_woff,
@@ -259,7 +244,6 @@ static void catalogFlushUpload() {
   s_cat_up_woff += s_cat_up_buflen;
   s_cat_up_buflen = 0;
 }
-
 bool localCatalogUploadBegin(uint32_t total_len) {
   (void)total_len;
   if (!s_inited || !s_io.file_write) return false;
@@ -277,7 +261,6 @@ bool localCatalogUploadBegin(uint32_t total_len) {
   s_cat_up_slot = (s_cat_slot == 0) ? 1 : 0;
   return true;
 }
-
 static bool catalogUploadHeader() {
   LsCatalogHdr h;
   if (!lsCatalogParseHeader(s_cat_up_hdr, &h)) return false;
@@ -462,6 +445,17 @@ static void maybeDailyExport(bool calm) {
   if (!due) return;
   s_export_tried_ms = millis() ? millis() : 1;
   if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
+}
+
+bool localStorageTestCorruptCatalog() {
+  if (!s_inited || !s_io.file_write || !s_io.file_exists) return false;
+  const int slot = s_cat_slot >= 0 ? s_cat_slot : 0;
+  if (!s_io.file_exists(s_io.ctx, catalogPath(slot))) return false;
+  uint8_t bad[8] = { 0 };
+  if (!s_io.file_write(s_io.ctx, catalogPath(slot), 0, bad, sizeof(bad))) return false;
+  localCatalogRefresh();
+  logSD("Catalog: header corrupted by test route");
+  return true;
 }
 
 LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size) {
@@ -816,7 +810,7 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   if (!s_inited || !s_dev || !s_lock || !status) return false;
   xSemaphoreTake(s_lock, portMAX_DELAY);
   LsCatalogIo cio = { nullptr, nullptr, 0 };
-  if (s_cat_slot >= 0) {
+  if (s_cat_slot >= 0 || s_cat_damaged) {
     cio.read = catHwRead;
     cio.size = (uint32_t)LS_CATALOG_FILE_BYTES;
   }
