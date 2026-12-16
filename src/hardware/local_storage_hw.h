@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "services/local_catalog.h"
+#include "services/local_export.h"
 #include "services/local_spoolman.h"
 #include "services/local_storage.h"
 
@@ -48,6 +49,8 @@ size_t localStorageTestJson(char* out, size_t n);
 
 // History events (verlauf): current file and read access for the web API.
 uint32_t localInventoryHistoryUsed();
+// Writes the history as comma separated JSON objects (for the export).
+bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx);
 bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out);
 
 // ---- filament catalog on the card (P4) ----

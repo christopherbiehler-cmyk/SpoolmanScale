@@ -418,7 +418,7 @@ static bool exportSlotNow() {
   const uint32_t seq = st ? st->seq : 0;
   const time_t nowt = time(nullptr);
   const uint32_t stamp = nowt > 1000000000 ? (uint32_t)nowt : 0;
-  LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink };
+  LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink, localExportHistory, nullptr };
   const bool ok = st && lsExportWrite(st, eo);
   xSemaphoreGive(s_lock);
   // Pad the rest with spaces: valid JSON whitespace.
@@ -736,6 +736,27 @@ static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
   LsStatus st = lsStorageJournalAppend(s_dev, entry, len);
   if (st == LS_OK) st = lsStoreApplyEntry(s_dev->store, entry, len);
   return st == LS_OK;
+}
+
+bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx) {
+  (void)ctx;
+  const uint32_t total = localInventoryHistoryUsed() / LS_HISTORY_EVENT_BYTES;
+  bool first = true;
+  char item[288];
+  for (uint32_t i = 0; i < total; i++) {
+    LsHistoryEvent e;
+    if (!localInventoryHistoryRead(i, &e)) continue;
+    const int n = snprintf(item, sizeof(item),
+        "%s{\"seq\":%u,\"time\":%u,\"key\":\"%s\",\"source\":%u,"
+        "\"kind\":\"%s\",\"field_id\":%u,\"before\":%.2f,\"after\":%.2f}",
+        first ? "" : ",", (unsigned)e.seq, (unsigned)e.time, e.ss_key,
+        (unsigned)e.source, e.kind == LS_HIST_WEIGH ? "weigh" : "change",
+        (unsigned)e.field_id, (double)e.before, (double)e.after);
+    if (n <= 0 || (size_t)n >= sizeof(item)) continue;
+    if (!sink(sink_ctx, item, (size_t)n)) return false;
+    first = false;
+  }
+  return true;
 }
 
 static void histDrain() {

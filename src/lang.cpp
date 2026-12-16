@@ -5162,6 +5162,9 @@ const char* const STRINGS[][3] = {
   { "Sicherung wird eingespielt.",
     "Backup is being restored.",
     "Sauvegarde en cours." },  // STR_W_INV_IMPORT_OK
+  { "Spooly-Export",
+    "Spooly export",
+    "Export Spooly" },  // STR_W_INV_SPOOLY
 };
 
 StringID tagWriteResultString(uint8_t code) {

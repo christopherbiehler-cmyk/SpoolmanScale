@@ -16,6 +16,9 @@ struct LsExportOut {
   size_t buf_size;
   LsExportSink sink;
   void* ctx;
+  // Optional: writes comma separated history event objects (no brackets).
+  bool (*history)(void* ctx, LsExportSink sink, void* sink_ctx);
+  void* hist_ctx;
 };
 
 bool lsExportWrite(const LsStore* store, const LsExportOut& out);

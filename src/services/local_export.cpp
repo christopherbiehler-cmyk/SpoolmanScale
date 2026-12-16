@@ -100,5 +100,7 @@ bool lsExportWrite(const LsStore* st, const LsExportOut& out) {
     first = false;
     if (!writeRecord(&w, sink, ctx)) return false;
   }
-  return sinkStr(sink, ctx, "],\"archive\":[],\"history\":[]}");
+  if (!sinkStr(sink, ctx, "],\"archive\":[],\"history\":[")) return false;
+  if (out.history && !out.history(out.hist_ctx, sink, ctx)) return false;
+  return sinkStr(sink, ctx, "]}");
 }

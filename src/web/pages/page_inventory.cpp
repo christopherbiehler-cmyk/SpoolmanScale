@@ -101,7 +101,10 @@ static String body() {
          "<button class='quiet' id='iv-r' data-ic='rf'></button></div>"
          "<span class='msg' id='iv-m'></span>"
          "<p class='note' id='iv-b'></p>"
-         "<a class='go' id='iv-d' href='/api/inventory/export' download='inventory.json'></a>"
+         "<a class='go' id='iv-d' href='/api/inventory/export' download='inventory.json'></a> "
+         "<button class='quiet' id='iv-sp' type='button' data-ic='dl'>");
+  h += T(STR_W_INV_SPOOLY);
+  h += F("</button>"
          "<p class='note' id='iv-o'></p>"
          "<div class='field'><label>");
   h += T(STR_W_INV_BASE);
@@ -256,6 +259,17 @@ static String body() {
          "if(j&&j.ok){flash('iv-im',IM.impOk,false,6000);setTimeout(()=>location.reload(),1500);}"
          "else flash('iv-im',(j&&j.msg)?j.msg:IM.impBad,true,8000);});});})"
          ".catch(()=>flash('iv-im',IM.impBad,true,6000));});}"
+         "function ivSpooly(){"
+         "const rows=IV.map(s=>{"
+         "const o={};for(const k in s){if(k!=='filament')o[k]=s[k];}"
+         "const f=s.filament||{};for(const k in f){if(k!=='vendor')o['filament.'+k]=f[k];}"
+         "const v=f.vendor||{};for(const k in v)o['filament.vendor.'+k]=v[k];"
+         "return o;});"
+         "const b=new Blob([JSON.stringify(rows)],{type:'application/json'});"
+         "const a=document.createElement('a');a.href=URL.createObjectURL(b);"
+         "a.download='spooly-export.json';document.body.appendChild(a);a.click();"
+         "a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);}"
+         "if($('iv-sp'))$('iv-sp').addEventListener('click',ivSpooly);"
          "const qp=new URLSearchParams(location.search).get('spool');"
          "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';}"
          "ivLoad();"
@@ -384,7 +398,7 @@ static void routes(WebServer& srv) {
     const uint32_t stamp = now > 1000000000 ? (uint32_t)now : 0;
     srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
     srv.send(200, "application/json", "");
-    LsExportOut eo = { stamp, buf, INV_PAGE_BUF, webExportSink, &srv };
+    LsExportOut eo = { stamp, buf, INV_PAGE_BUF, webExportSink, &srv, localExportHistory, nullptr };
     const bool ok = buf && lsExportWrite(st, eo);
     if (!ok) srv.sendContent("{}");
     srv.sendContent("");
