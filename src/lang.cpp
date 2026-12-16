@@ -5180,6 +5180,15 @@ const char* const STRINGS[][3] = {
   { "Stand: %s",
     "Stand: %s",
     "État : %s" },  // STR_W_INV_STAND
+  { "Verlauf",
+    "History",
+    "Historique" },  // STR_W_INV_HISTORY
+  { "Wägung",
+    "Weighing",
+    "Pesée" },  // STR_W_INV_WEIGH
+  { "Änderung",
+    "Change",
+    "Modification" },  // STR_W_INV_CHANGE
 };
 
 StringID tagWriteResultString(uint8_t code) {

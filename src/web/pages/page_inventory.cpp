@@ -118,6 +118,10 @@ static String body() {
          "<div class='card wide'><div id='iv-l'><p class='hint'>");
   h += T(STR_W_LOADING);
   h += F("</p></div></div><div class='card wide'><h2>");
+  h += T(STR_W_INV_HISTORY);
+  h += F("</h2><div id='iv-h'><p class='hint'>");
+  h += T(STR_W_LOADING);
+  h += F("</p></div></div><div class='card wide'><h2>");
   h += T(STR_W_INV_STATE);
   h += F("</h2><p class='note' id='iv-st'></p>");
   if (webGateOpen(GATE_MAINT)) {
@@ -160,6 +164,9 @@ static String body() {
   h += F(",slot:");   h += jsStr(T(STR_W_INV_SLOT));
   h += F(",stand:");  h += jsStr(T(STR_W_INV_STAND));
   h += F(",copied:"); h += jsStr(T(STR_W_INV_COPIED));
+  h += F(",hist:");   h += jsStr(T(STR_W_INV_HISTORY));
+  h += F(",weigh:");  h += jsStr(T(STR_W_INV_WEIGH));
+  h += F(",change:"); h += jsStr(T(STR_W_INV_CHANGE));
   h += F("};"
          "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
@@ -244,6 +251,17 @@ static String body() {
          "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
          "$('iv-st').textContent=st;"
          "if(IV.length)ivDraw();});}"
+         "function ivHist(){"
+         "getJson('/api/inventory/history?since=0&limit=50').then(d=>{"
+         "if(!d||!d.events)return;"
+         "const h=document.getElementById('iv-h');if(!h)return;"
+         "if(!d.events.length){h.innerHTML='<p class=\"hint\">-</p>';return;}"
+         "h.innerHTML=d.events.slice().reverse().map(e=>{"
+         "const t=e.time?new Date(e.time*1000).toLocaleString():'';"
+         "const k=e.kind==='weigh'?IM.weigh:IM.change;"
+         "return '<div class=\"listrow\"><span class=\"nm\">'+ive(t+' '+k+' '+e.key)+'</span>'"
+         "+'<span class=\"sz\">'+ive(Math.round(e.before)+' -> '+Math.round(e.after)+' g')+'</span></div>';"
+         "}).join('');});}"
          "function ivLoad(){"
          "fetch('/api/inventory/list').then(r=>{if(!r.ok)throw new Error();return r.json();})"
          ".catch(()=>null).then(d=>{"
@@ -309,8 +327,8 @@ static String body() {
          "if(navigator.clipboard)navigator.clipboard.writeText(rep).then(()=>flash('iv-im',IM.copied,false,4000));});"
          "const qp=new URLSearchParams(location.search).get('spool');"
          "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';}"
-         "ivLoad();ivSlots();"
-         "setInterval(()=>{if(!document.hidden)ivLoad();},5000);}");
+         "ivLoad();ivHist();ivSlots();"
+         "setInterval(()=>{if(!document.hidden){ivLoad();ivHist();}},5000);}");
   h += F("</script>");
   return h;
 }
