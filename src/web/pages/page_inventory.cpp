@@ -599,6 +599,60 @@ static void routes(WebServer& srv) {
     }
   });
 
+  srv.on("/api/inventory/history", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
+    const uint32_t since = srv.hasArg("since")
+        ? (uint32_t)strtoul(srv.arg("since").c_str(), nullptr, 10) : 0;
+    long limit = srv.hasArg("limit") ? srv.arg("limit").toInt() : 50;
+    if (limit < 1) limit = 1;
+    if (limit > 200) limit = 200;
+    localInventoryLock();
+    const LsStore* st = localInventoryStore();
+    char inv[LS_INV_ID_CHARS + 1] = "";
+    uint32_t seq = 0;
+    if (st) { snprintf(inv, sizeof(inv), "%s", st->inventory_id); seq = st->seq; }
+    localInventoryUnlock();
+    const uint32_t used = localInventoryHistoryUsed();
+    const uint32_t total = used / LS_HISTORY_EVENT_BYTES;
+    srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    srv.send(200, "application/json", "");
+    char head[160];
+    snprintf(head, sizeof(head),
+             "{\"format_version\":1,\"inventory_id\":\"%s\",\"since\":%u,\"events\":[",
+             inv, (unsigned)since);
+    srv.sendContent(head);
+    bool first = true, more = false;
+    long emitted = 0;
+    size_t bytes = 0;
+    uint32_t last_seq = since;
+    char item[320];
+    for (uint32_t i = 0; i < total; i++) {
+      LsHistoryEvent e;
+      if (!localInventoryHistoryRead(i, &e)) continue;
+      if (e.seq <= since) continue;
+      if (emitted >= limit || bytes >= 24576) { more = true; break; }
+      const int n = snprintf(item, sizeof(item),
+          "%s{\"seq\":%u,\"time\":%u,\"key\":\"%s\",\"source\":%u,"
+          "\"kind\":\"%s\",\"field_id\":%u,\"before\":%.2f,\"after\":%.2f}",
+          first ? "" : ",", (unsigned)e.seq, (unsigned)e.time, e.ss_key,
+          (unsigned)e.source, e.kind == LS_HIST_WEIGH ? "weigh" : "change",
+          (unsigned)e.field_id, (double)e.before, (double)e.after);
+      if (n <= 0 || (size_t)n >= sizeof(item)) continue;
+      srv.sendContent(item, (size_t)n);
+      bytes += (size_t)n;
+      first = false;
+      emitted++;
+      last_seq = e.seq;
+    }
+    char tail[96];
+    if (!more && last_seq < seq) last_seq = seq;
+    snprintf(tail, sizeof(tail), "],\"more\":%s,\"to_seq\":%u}",
+             more ? "true" : "false", (unsigned)last_seq);
+    srv.sendContent(tail);
+    srv.sendContent("");
+  });
+
   srv.on("/api/inventory/status", HTTP_GET, [&srv]() {
     if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
     if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;

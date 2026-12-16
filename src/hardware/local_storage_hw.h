@@ -46,6 +46,10 @@ bool localStorageTestRequestSetup();
 bool localStorageTestRequestState();
 size_t localStorageTestJson(char* out, size_t n);
 
+// History events (verlauf): current file and read access for the web API.
+uint32_t localInventoryHistoryUsed();
+bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out);
+
 // ---- filament catalog on the card (P4) ----
 struct LocalCatalogInfo {
   bool present;

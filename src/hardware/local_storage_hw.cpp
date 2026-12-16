@@ -378,6 +378,12 @@ bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
 static uint8_t* s_exp_buf = nullptr;
 static uint32_t s_export_tried_ms = 0;
 static LsStore* s_import_old = nullptr;
+#define HIST_Q_MAX 8u
+static LsHistoryEvent s_hist_q[HIST_Q_MAX];
+static uint8_t s_hist_head = 0;
+static uint8_t s_hist_count = 0;
+static uint8_t s_cur_source = LS_SOURCE_WEB;
+static void histDrain();
 
 struct ExpFileSink {
   File* f;
@@ -646,6 +652,7 @@ void localStorageTick() {
     logSD("Import: new stand active");
   }
   if (done) maybeDailyExport(calm);
+  histDrain();
 }
 
 bool localStorageSleepReady() {
@@ -674,12 +681,89 @@ bool localStorageTestRequestState() {
   return true;
 }
 
+static void histQueue(const LsHistoryEvent& e) {
+  if (s_hist_count >= HIST_Q_MAX) return;
+  const uint8_t idx = (uint8_t)((s_hist_head + s_hist_count) % HIST_Q_MAX);
+  s_hist_q[idx] = e;
+  s_hist_count++;
+}
+
+static void histNoteSpoolPatch(const LsEntryView& view) {
+  const uint8_t* p = view.payload;
+  if (!p || view.payload_len < 7 || p[0] != LS_TYPE_SPOOL) return;
+  const uint32_t id = lsGetU32(p + 1);
+  const uint16_t count = lsGetU16(p + 5);
+  const int slot = lsStoreFindSpoolById(s_dev->store, id);
+  if (slot < 0) return;
+  LsSpoolRec before;
+  if (lsStoreGetSpool(s_dev->store, slot, before) != LS_OK) return;
+  size_t pos = 7;
+  const time_t nowt = time(nullptr);
+  for (uint16_t k = 0; k < count && pos + 4 <= view.payload_len; k++) {
+    const uint8_t fid = p[pos];
+    const uint16_t len = lsGetU16(p + pos + 2);
+    pos += 4;
+    if (pos + len > view.payload_len) break;
+    if (len == 4 && (fid == LS_FID_REMAINING_WEIGHT || fid == LS_FID_INITIAL_WEIGHT)) {
+      float after = 0.0f;
+      memcpy(&after, p + pos, 4);
+      float beforeV = 0.0f;
+      if (fid == LS_FID_REMAINING_WEIGHT) beforeV = before.remaining_weight;
+      else beforeV = before.initial_weight;
+      LsHistoryEvent e = {};
+      e.seq = view.seq;
+      e.time = nowt > 1000000000 ? (uint32_t)nowt : 0;
+      memcpy(e.ss_key, before.ss_key, LS_KEY_CHARS);
+      e.ss_key[LS_KEY_CHARS] = '\0';
+      e.source = s_cur_source;
+      e.kind = (fid == LS_FID_REMAINING_WEIGHT) ? LS_HIST_WEIGH : LS_HIST_CHANGE;
+      e.field_id = fid;
+      e.before = beforeV;
+      e.after = after;
+      histQueue(e);
+    }
+    pos += len;
+  }
+}
+
 static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
   (void)ctx;
   if (!s_dev) return false;
+  LsEntryView view;
+  size_t consumed = 0;
+  if (lsEntryDecode(entry, len, view, &consumed) == LS_OK && view.type == LS_ENTRY_FIELDS)
+    histNoteSpoolPatch(view);
   LsStatus st = lsStorageJournalAppend(s_dev, entry, len);
   if (st == LS_OK) st = lsStoreApplyEntry(s_dev->store, entry, len);
   return st == LS_OK;
+}
+
+static void histDrain() {
+  if (!s_inited || !s_dev) return;
+  while (s_hist_count > 0) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    LsHistoryEvent ev = s_hist_q[s_hist_head];
+    bool ok = lsStorageHistoryAppend(s_dev, ev);
+    if (!ok) { (void)lsStorageHistoryRollover(s_dev); ok = lsStorageHistoryAppend(s_dev, ev); }
+    if (ok) { s_hist_head = (uint8_t)((s_hist_head + 1) % HIST_Q_MAX); s_hist_count--; }
+    xSemaphoreGive(s_lock);
+    if (!ok) { logSD("History: append failed, file full"); break; }
+  }
+}
+
+uint32_t localInventoryHistoryUsed() {
+  return (s_inited && s_dev) ? s_dev->hist_used : 0;
+}
+
+bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out) {
+  if (!out || !s_inited || !s_dev || !s_io.file_read) return false;
+  const uint32_t off = index * LS_HISTORY_EVENT_BYTES;
+  if (off + LS_HISTORY_EVENT_BYTES > s_dev->hist_used) return false;
+  char pth[64];
+  lsPathHistoryFile(s_dev->hist_file, pth, sizeof(pth));
+  uint8_t buf[LS_HISTORY_EVENT_BYTES];
+  if (!s_io.file_read(s_io.ctx, pth, off, buf, sizeof(buf))) return false;
+  return lsHistoryDecode(buf, sizeof(buf), *out) == LS_OK;
 }
 
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status) {
@@ -692,9 +776,13 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   }
   char base[96];
   (void)localInventoryBaseUrl(base, sizeof(base));
+  const bool is_measure = req.path && strstr(req.path, "/measure") != nullptr;
+  const uint8_t prev_source = s_cur_source;
+  s_cur_source = is_measure ? LS_SOURCE_TAG : LS_SOURCE_WEB;
   LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr, cio,
                         base[0] ? base : nullptr };
   const int code = lsSpoolmanHandle(ctx, req, out, out_size);
+  s_cur_source = prev_source;
   if (code >= 400) {
     char ec[6];
     lsSpoolmanLastError(ctx, ec);
