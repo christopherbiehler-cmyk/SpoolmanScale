@@ -54,6 +54,8 @@ extern bool local_begin_pending;
 extern bool local_start_pending;
 extern bool local_adopt_pending;
 extern int8_t local_adopt_answer;
+// Web edited a spool that is on the display: re-read it on the loop.
+extern int web_spool_refresh_id;
 extern bool show_online_pending;
 
 // Set by the web route, consumed in appLoop(). Not applied in the handler

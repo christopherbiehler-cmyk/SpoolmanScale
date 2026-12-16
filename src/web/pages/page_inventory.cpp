@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "app/app_state.h"
+#include "app/deferred_actions.h"
 #include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "services/backend_profiles.h"
@@ -191,6 +192,8 @@ static String body() {
   h += F(",rem:");    h += jsStr(T(STR_W_INV_REMAINING));
   h += F(",lot:");    h += jsStr(T(STR_W_INV_LOT));
   h += F(",err:");    h += jsStr(T(STR_W_LOAD_FAIL));
+  h += F(",sbuf:");   h += jsStr(T(STR_W_INV_STANDBUF));
+  h += F(",errs:");   h += jsStr(T(STR_W_INV_ERRORS));
   h += F("};"
          "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
@@ -267,7 +270,11 @@ static String body() {
          "$('iv-o').textContent=(age>=30)?IM.old:'';"
          "$('iv-d').textContent=IM.dl;"
          "$('iv-base').value=IST.base||'';"
-         "$('iv-st').textContent='seq '+IST.seq+(IST.catalog_age>=0?', catalog '+IST.catalog_age+' d':'')+(IST.card?', SD':'');"
+         "let st='seq '+IST.seq+' | '+IM.sbuf.replace('%u',IST.sa||0).replace('%u',IST.sb||0).replace('%u',IST.buf||0);"
+         "if(IST.catalog_age>=0)st+=' | catalog '+IST.catalog_age+' d';"
+         "if(!IST.card)st+=' | no SD';"
+         "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
+         "$('iv-st').textContent=st;"
          "if(IV.length)ivDraw();});}"
          "function ivLoad(){"
          "fetch('/api/inventory/list').then(r=>{if(!r.ok)throw new Error();return r.json();})"
@@ -426,6 +433,7 @@ static void routes(WebServer& srv) {
     LsSpoolmanReq req = { "PATCH", path, nullptr, (const uint8_t*)b.c_str(), b.length() };
     int status = 500;
     if (!localStorageHandle(req, out, 8192, &status)) status = 503;
+    if (status >= 200 && status < 300) web_spool_refresh_id = (int)id;
     srv.send(status, "application/json", out);
   });
 
@@ -518,7 +526,10 @@ static void routes(WebServer& srv) {
   srv.on("/api/inventory/changes/ack", HTTP_POST, [&srv]() {
     if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
     if (!webRequire(srv, GATE_CONFIG, T(STR_W_NAV_INVENTORY))) return;
-    srv.send(200, "application/json", "{\"ok\":true}");
+    uint32_t seq = srv.hasArg("seq") ? (uint32_t)strtoul(srv.arg("seq").c_str(), nullptr, 10) : 0;
+    if (seq == 0) seq = (uint32_t)strtoul(srv.arg("plain").c_str(), nullptr, 10);
+    const bool ok = localInventorySetAck(seq, "web");
+    srv.send(ok ? 200 : 500, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
   });
 
   srv.on("/api/inventory/base", HTTP_POST, [&srv]() {
@@ -586,7 +597,16 @@ static void routes(WebServer& srv) {
     out += F(",\"card\":"); out += si.card ? F("true") : F("false");
     out += F(",\"dirty\":"); out += si.dirty ? F("true") : F("false");
     out += F(",\"current\":"); out += String((unsigned)(sm_id > 0 ? sm_id : 0));
-    out += F(",\"base\":\""); out += jsonEsc(base); out += F("\"}");
+    out += F(",\"base\":\""); out += jsonEsc(base);
+    out += F("\",\"sa\":"); out += String((unsigned)(si.slot_valid[0] ? si.slot_seq[0] : 0));
+    out += F(",\"sb\":"); out += String((unsigned)(si.slot_valid[1] ? si.slot_seq[1] : 0));
+    out += F(",\"buf\":"); out += String((unsigned)si.buffer_pct);
+    out += F(",\"errs\":[");
+    for (uint8_t k = 0; k < si.error_count; k++) {
+      if (k) out += ',';
+      out += F("{\"c\":\""); out += si.errors[k]; out += F("\",\"t\":"); out += String((unsigned)si.error_times[k]); out += '}';
+    }
+    out += F("]}");
     srv.send(200, "application/json", out);
   });
 }

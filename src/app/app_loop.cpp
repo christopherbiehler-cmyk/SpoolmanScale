@@ -1520,6 +1520,14 @@ void appLoop() {
   // Showing it is the confirmation that matters - the browser reports the
   // write, but the scale kept displaying whatever was there before.
   // A link from the tag page that wrote nothing ends the same way.
+  if (web_spool_refresh_id > 0) {
+    const int wid = web_spool_refresh_id;
+    web_spool_refresh_id = 0;
+    if (sm_found && sm_id == wid) {
+      logSDf("Web: spool %d changed, display refreshed", wid);
+      querySpoolmanById(wid);
+    }
+  }
   int linked_id = tagWriteTakeLinkedSpool();
   if (!linked_id) linked_id = tagLinkTakeLinkedSpool();
   if (linked_id) {

@@ -25,6 +25,7 @@ bool local_begin_pending = false;
 bool local_start_pending = false;
 bool local_adopt_pending = false;
 int8_t local_adopt_answer = -1;
+int web_spool_refresh_id = 0;
 bool show_online_pending = false;
 bool backend_mode_change_pending = false;
 uint8_t pending_backend_mode = 0;

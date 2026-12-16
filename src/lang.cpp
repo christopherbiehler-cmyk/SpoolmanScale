@@ -5144,6 +5144,12 @@ const char* const STRINGS[][3] = {
   { "Leer lassen für die Adresse der Waage.",
     "Leave empty for the scale's address.",
     "Vide : adresse de la balance." },  // STR_W_INV_BASE_HINT
+  { "Stand A %u, B %u, Puffer %u %%",
+    "Stand A %u, B %u, buffer %u %%",
+    "État A %u, B %u, tampon %u %%" },  // STR_W_INV_STANDBUF
+  { "Letzte Fehler",
+    "Recent errors",
+    "Erreurs récentes" },  // STR_W_INV_ERRORS
 };
 
 StringID tagWriteResultString(uint8_t code) {

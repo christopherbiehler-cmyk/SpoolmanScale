@@ -10,6 +10,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <stdio.h>
+#include <time.h>
 #include <string.h>
 
 #include "app/app_state.h"
@@ -46,6 +47,19 @@ static uint32_t s_cat_req_off = 0, s_cat_req_len = 0;
 static uint8_t* s_cat_req_dst = nullptr;
 static volatile uint32_t s_cat_req_res = 0;
 static SemaphoreHandle_t s_cat_done = nullptr;
+struct LocalErrEv { char code[5]; uint32_t at; };
+static LocalErrEv s_err_ring[5];
+static uint8_t s_err_head = 0;
+static uint8_t s_err_count = 0;
+static void noteErr(const char* code) {
+  if (!code || !code[0]) return;
+  LocalErrEv& e = s_err_ring[s_err_head];
+  snprintf(e.code, sizeof(e.code), "%s", code);
+  const time_t t = time(nullptr);
+  e.at = t > 1000000000 ? (uint32_t)t : 0;
+  s_err_head = (uint8_t)((s_err_head + 1u) % 5u);
+  if (s_err_count < 5) s_err_count++;
+}
 static SemaphoreHandle_t s_cat_req_mtx = nullptr;
 static bool s_cat_up_active = false;
 static bool s_cat_up_hdr_ok = false;
@@ -545,6 +559,11 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr, cio,
                         base[0] ? base : nullptr };
   const int code = lsSpoolmanHandle(ctx, req, out, out_size);
+  if (code >= 400) {
+    char ec[6];
+    lsSpoolmanLastError(ctx, ec);
+    if (ec[0]) noteErr(ec);
+  }
   xSemaphoreGive(s_lock);
   *status = code;
   return true;
@@ -589,8 +608,53 @@ LocalStatusInfo localInventoryStatus() {
   info.card_failed = s_dev->card_failed != 0;
   info.seq = s_dev->store ? s_dev->store->seq : 0;
   info.last_stand_seq = s_dev->last_stand_seq;
+  for (int i = 0; i < 2; i++) {
+    info.slot_valid[i] = s_dev->slot_valid[i] != 0;
+    info.slot_seq[i] = s_dev->slot_seq[i];
+  }
+  const uint32_t used = s_dev->j.write_sector * LS_FLASH_SECTOR_BYTES + s_dev->j.write_off;
+  const uint32_t cap = LS_FLASH_SECTORS * LS_FLASH_SECTOR_BYTES;
+  info.buffer_pct = cap ? (uint8_t)((used * 100u) / cap) : 0;
+  info.hist_used = s_dev->hist_used;
+  info.error_count = 0;
+  for (uint8_t k = 0; k < s_err_count && k < 5; k++) {
+    const uint8_t idx = (uint8_t)((s_err_head + 5u - 1u - k) % 5u);
+    memcpy(info.errors[k], s_err_ring[idx].code, 5);
+    info.error_times[k] = s_err_ring[idx].at;
+    info.error_count++;
+  }
   xSemaphoreGive(s_lock);
   return info;
+}
+
+bool localInventorySetAck(uint32_t seq, const char* name) {
+  if (!s_inited || !s_dev || !s_lock) return false;
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  LsStore* store = s_dev->store;
+  uint8_t slot = LS_CONSUMER_SLOTS - 1;
+  for (uint8_t i = 0; i < LS_CONSUMER_SLOTS; i++) {
+    if (store->consumers[i].name[0] && name &&
+        strncmp(store->consumers[i].name, name, LS_CONSUMER_NAME_MAX) == 0) { slot = i; break; }
+    if (!store->consumers[i].name[0]) slot = i;
+  }
+  uint8_t pay[5];
+  lsPayloadAck(slot, seq, pay);
+  const uint32_t eseq = lsStoreNextSeq(store);
+  LsEntryView ev = {};
+  ev.type = LS_ENTRY_ACK;
+  ev.seq = eseq;
+  snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", store->inventory_id);
+  ev.payload = pay;
+  ev.payload_len = 5;
+  uint8_t ent[LS_ENTRY_OVERHEAD + 8];
+  const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+  bool ok = false;
+  if (elen && commitRaw(nullptr, ent, elen)) {
+    (void)lsStoreSetAck(store, slot, name ? name : "web", seq);
+    ok = true;
+  }
+  xSemaphoreGive(s_lock);
+  return ok;
 }
 
 int32_t localStorageActiveSpoolCount() {

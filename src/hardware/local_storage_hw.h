@@ -84,8 +84,16 @@ struct LocalStatusInfo {
   bool card_failed;
   uint32_t seq;
   uint32_t last_stand_seq;
+  bool slot_valid[2];
+  uint32_t slot_seq[2];
+  uint8_t buffer_pct;
+  uint32_t hist_used;
+  char errors[5][5];
+  uint32_t error_times[5];
+  uint8_t error_count;
 };
 LocalStatusInfo localInventoryStatus();
+bool localInventorySetAck(uint32_t seq, const char* name);
 
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.
