@@ -5150,6 +5150,18 @@ const char* const STRINGS[][3] = {
   { "Letzte Fehler",
     "Recent errors",
     "Erreurs récentes" },  // STR_W_INV_ERRORS
+  { "Sicherung einspielen",
+    "Restore backup",
+    "Importer" },  // STR_W_INV_IMPORT
+  { "Sicherung einspielen? %d Hersteller, %d Filamente, %d Spulen.",
+    "Restore backup? %d vendors, %d filaments, %d spools.",
+    "Importer ? %d fabricants, %d filaments, %d bobines." },  // STR_W_INV_IMPORT_ASK
+  { "Datei ungültig",
+    "Invalid file",
+    "Fichier invalide" },  // STR_W_INV_IMPORT_BAD
+  { "Sicherung wird eingespielt.",
+    "Backup is being restored.",
+    "Sauvegarde en cours." },  // STR_W_INV_IMPORT_OK
 };
 
 StringID tagWriteResultString(uint8_t code) {

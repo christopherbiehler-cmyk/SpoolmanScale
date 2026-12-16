@@ -20,6 +20,7 @@
 #include "services/data_layout.h"
 #include "services/local_spoolman.h"
 #include "services/local_export.h"
+#include "services/local_import.h"
 #include "services/local_store_internal.h"
 #include "services/prefs_store.h"
 #include "web/web_access.h"
@@ -376,6 +377,7 @@ bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
 // ---- daily export slots (P5): export/slot_1 .. slot_7.json ----
 static uint8_t* s_exp_buf = nullptr;
 static uint32_t s_export_tried_ms = 0;
+static LsStore* s_import_old = nullptr;
 
 struct ExpFileSink {
   File* f;
@@ -453,6 +455,32 @@ static void maybeDailyExport(bool calm) {
   if (!due) return;
   s_export_tried_ms = millis() ? millis() : 1;
   if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
+}
+
+LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size) {
+  if (err && err_size) err[0] = '\0';
+  if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
+  localInventoryLock();
+  if (s_dev->loading || s_dev->wr_phase != LS_WR_IDLE || s_dev->import_store ||
+      s_dev->card_failed) {
+    localInventoryUnlock();
+    if (err && err_size) snprintf(err, err_size, "busy");
+    return LS_ERR_BUSY;
+  }
+  LsStore* ns = nullptr;
+  const LsStatus st = localImportFromJson(json, len, &ns, err, err_size);
+  if (st == LS_OK && !lsStorageImportBegin(s_dev, ns)) {
+    heap_caps_free(ns);
+    localInventoryUnlock();
+    if (err && err_size) snprintf(err, err_size, "busy");
+    return LS_ERR_BUSY;
+  }
+  if (st == LS_OK) {
+    s_import_old = s_dev->store;
+    logSD("Import: validated, writing new stand");
+  }
+  localInventoryUnlock();
+  return st;
 }
 
 void localInventoryPrepareOta() {
@@ -612,6 +640,11 @@ void localStorageTick() {
   const bool done = s_dev->wr_phase == LS_WR_IDLE && !s_dev->loading;
   xSemaphoreGive(s_lock);
   if (done && s_test_calm) s_test_calm = false;
+  if (s_import_old && s_dev && s_dev->store != s_import_old && s_dev->wr_phase == LS_WR_IDLE) {
+    heap_caps_free(s_import_old);
+    s_import_old = nullptr;
+    logSD("Import: new stand active");
+  }
   if (done) maybeDailyExport(calm);
 }
 

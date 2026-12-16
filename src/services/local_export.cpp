@@ -84,6 +84,9 @@ bool lsExportWrite(const LsStore* st, const LsExportOut& out) {
     Jw w; jwInit(&w, buf, buf_size);
     jwCh(&w, '{');
     jwStr(&w, "id"); jwCh(&w, ':'); jwU(&w, fd.id); jwCh(&w, ',');
+    jwStr(&w, "target"); jwCh(&w, ':');
+    jwStr(&w, fd.target == LS_TYPE_FILAMENT ? "filament" : fd.target == LS_TYPE_VENDOR ? "vendor" : "spool");
+    jwCh(&w, ',');
     jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, fd.key); jwCh(&w, ',');
     jwStr(&w, "name"); jwCh(&w, ':'); jwStr(&w, fd.name); jwCh(&w, ',');
     jwStr(&w, "field_type"); jwCh(&w, ':');

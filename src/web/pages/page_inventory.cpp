@@ -115,7 +115,14 @@ static String body() {
   h += T(STR_W_LOADING);
   h += F("</p></div></div><div class='card wide'><h2>");
   h += T(STR_W_INV_STATE);
-  h += F("</h2><p class='note' id='iv-st'></p></div></div><script>");
+  h += F("</h2><p class='note' id='iv-st'></p>");
+  if (webGateOpen(GATE_MAINT)) {
+    h += F("<div class='inrow'><input id='iv-imp-f' type='file' accept='.json' style='display:none'>"
+           "<button class='quiet' id='iv-imp' data-ic='up'>");
+    h += T(STR_W_INV_IMPORT);
+    h += F("</button><span class='msg' id='iv-im'></span></div>");
+  }
+  h += F("</div></div><script>");
   h += webShellJsStrings();
   h += F("const IM={arch:");  h += jsStr(T(STR_W_INV_ARCHIVE));
   h += F(",unarch:"); h += jsStr(T(STR_W_INV_UNARCHIVE));
@@ -135,6 +142,9 @@ static String body() {
   h += F(",err:");    h += jsStr(T(STR_W_LOAD_FAIL));
   h += F(",sbuf:");   h += jsStr(T(STR_W_INV_STANDBUF));
   h += F(",errs:");   h += jsStr(T(STR_W_INV_ERRORS));
+  h += F(",impAsk:"); h += jsStr(T(STR_W_INV_IMPORT_ASK));
+  h += F(",impBad:"); h += jsStr(T(STR_W_INV_IMPORT_BAD));
+  h += F(",impOk:");  h += jsStr(T(STR_W_INV_IMPORT_OK));
   h += F("};"
          "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
@@ -231,6 +241,21 @@ static String body() {
          "$('iv-r').addEventListener('click',ivLoad);"
          "$('iv-bs').addEventListener('click',function(){"
          "postFlash('/api/inventory/base',$('iv-base').value,'iv-bm',3000);});"
+         "if($('iv-imp')){"
+         "$('iv-imp').addEventListener('click',function(){$('iv-imp-f').click();});"
+         "$('iv-imp-f').addEventListener('change',function(){"
+         "const f=this.files&&this.files[0];if(!f)return;"
+         "f.text().then(t=>{let d=null;try{d=JSON.parse(t);}catch(e){}"
+         "if(!d||d.format_version!==1||!Array.isArray(d.vendors)||!Array.isArray(d.filaments)||!Array.isArray(d.spools))"
+         "{flash('iv-im',IM.impBad,true,6000);return;}"
+         "const msg=IM.impAsk.replace('%d',d.vendors.length).replace('%d',d.filaments.length).replace('%d',d.spools.length);"
+         "ask(msg,WS.yes).then(ok=>{if(!ok)return;"
+         "const fd=new FormData();fd.append('file',new Blob([t],{type:'application/json'}),'backup.json');"
+         "return fetch('/api/inventory/import',{method:'POST',body:fd})"
+         ".then(r=>r.json()).catch(()=>null).then(j=>{"
+         "if(j&&j.ok){flash('iv-im',IM.impOk,false,6000);setTimeout(()=>location.reload(),1500);}"
+         "else flash('iv-im',(j&&j.msg)?j.msg:IM.impBad,true,8000);});});})"
+         ".catch(()=>flash('iv-im',IM.impBad,true,6000));});}"
          "const qp=new URLSearchParams(location.search).get('spool');"
          "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';}"
          "ivLoad();"
@@ -518,6 +543,60 @@ static void routes(WebServer& srv) {
     snprintf(loc, sizeof(loc), "/inventory?spool=%u", (unsigned)id);
     srv.sendHeader("Location", loc);
     srv.send(302, "text/plain", "");
+  });
+
+  static char* s_imp_buf = nullptr;
+  static size_t s_imp_len = 0;
+  static bool s_imp_refused = false;
+  static bool s_imp_failed = false;
+  static char s_imp_err[64] = "";
+  static bool s_imp_ok = false;
+  srv.on("/api/inventory/import", HTTP_POST, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_INVENTORY))) return;
+    if (s_imp_refused || s_imp_failed || !s_imp_ok) {
+      char out[200];
+      const char* msg = s_imp_err[0] ? s_imp_err : "import";
+      snprintf(out, sizeof(out), "{\"ok\":false,\"code\":\"LS-13\",\"msg\":\"%s\"}", msg);
+      srv.send(422, "application/json", out);
+    } else {
+      srv.send(200, "application/json", "{\"ok\":true}");
+    }
+    if (s_imp_buf) { heap_caps_free(s_imp_buf); s_imp_buf = nullptr; }
+    s_imp_ok = false;
+    s_imp_refused = false;
+    s_imp_failed = false;
+    s_imp_err[0] = '\0';
+  }, [&srv]() {
+    HTTPUpload& up = srv.upload();
+    if (up.status == UPLOAD_FILE_START) {
+      s_imp_ok = false; s_imp_failed = false; s_imp_err[0] = '\0';
+      s_imp_refused = !webAllowed(srv, GATE_MAINT);
+      if (!s_imp_refused) {
+        if (s_imp_buf) { heap_caps_free(s_imp_buf); s_imp_buf = nullptr; }
+        s_imp_buf = (char*)heap_caps_malloc(600 * 1024, MALLOC_CAP_SPIRAM);
+        s_imp_len = 0;
+        if (!s_imp_buf) { s_imp_refused = true; snprintf(s_imp_err, sizeof(s_imp_err), "no memory"); }
+      }
+      return;
+    }
+    if (s_imp_refused || s_imp_failed || !s_imp_buf) {
+      if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) s_imp_failed = true;
+      return;
+    }
+    if (up.status == UPLOAD_FILE_WRITE) {
+      if (s_imp_len + up.currentSize >= 600 * 1024) {
+        s_imp_failed = true; snprintf(s_imp_err, sizeof(s_imp_err), "file too large");
+        return;
+      }
+      memcpy(s_imp_buf + s_imp_len, up.buf, up.currentSize);
+      s_imp_len += up.currentSize;
+    } else if (up.status == UPLOAD_FILE_END) {
+      const LsStatus st = localInventoryImportJson(s_imp_buf, s_imp_len, s_imp_err, sizeof(s_imp_err));
+      s_imp_ok = (st == LS_OK);
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+      s_imp_failed = true; snprintf(s_imp_err, sizeof(s_imp_err), "aborted");
+    }
   });
 
   srv.on("/api/inventory/status", HTTP_GET, [&srv]() {

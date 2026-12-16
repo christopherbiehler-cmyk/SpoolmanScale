@@ -96,6 +96,8 @@ LocalStatusInfo localInventoryStatus();
 bool localInventorySetAck(uint32_t seq, const char* name);
 // Before an OTA update: write a fresh export slot and a fresh stand.
 void localInventoryPrepareOta();
+// Validates an export JSON and starts writing it as a new stand (P2 import).
+LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size);
 
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.

@@ -1,0 +1,201 @@
+#include "services/local_import.h"
+
+#include <ArduinoJson.h>
+#include <esp_heap_caps.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+struct PSRamAlloc : ArduinoJson::Allocator {
+  void* allocate(size_t size) override {
+    void* p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    return p ? p : malloc(size);
+  }
+  void deallocate(void* p) override { heap_caps_free(p); }
+  void* reallocate(void* p, size_t n) override {
+    void* q = heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM);
+    return q ? q : realloc(p, n);
+  }
+};
+static PSRamAlloc s_alloc;
+
+static void fail(char* err, size_t n, const char* field, int entry) {
+  if (err && n) snprintf(err, n, "%s: entry %d", field, entry + 1);
+}
+
+// "YYYY-MM-DDTHH:MM:SSZ" -> epoch seconds (0 for empty or bad).
+static uint32_t parseTime(const char* s) {
+  if (!s || !s[0]) return 0;
+  int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+  if (sscanf(s, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) < 3) return 0;
+  if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31) return 0;
+  // Days since 1970-01-01 (Howard Hinnant's civil algorithm).
+  int yy = y - (mo <= 2);
+  const int era = (yy >= 0 ? yy : yy - 399) / 400;
+  const unsigned yoe = (unsigned)(yy - era * 400);
+  const unsigned doy = (153u * (mo + (mo > 2 ? -3 : 9)) + 2u) / 5u + (unsigned)d - 1u;
+  const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+  const long days = (long)era * 146097L + (long)doe - 719468L;
+  if (days < 0) return 0;
+  const long sec = days * 86400L + h * 3600L + mi * 60L + se;
+  return sec > 0 ? (uint32_t)sec : 0;
+}
+
+static void makeKey(const char* src, uint32_t salt, char out[LS_KEY_CHARS + 1]) {
+  uint64_t h = 1469598103934665603ull ^ salt;
+  for (const unsigned char* p = (const unsigned char*)(src ? src : ""); *p; p++) {
+    h ^= *p; h *= 1099511628211ull;
+  }
+  lsKeyMake(h, out);
+}
+
+static void readExtra(LsExtra* ex, JsonObjectConst j, const char* own_key) {
+  lsExtraClear(ex);
+  for (JsonPairConst kv : j) {
+    const char* k = kv.key().c_str();
+    if (!strcmp(k, "ss_key") || !strcmp(k, "ss_old_ids")) continue;
+    if (strlen(k) > LS_EXTRA_KEY_MAX) continue;
+    if (kv.value().is<const char*>()) lsExtraSet(ex, k, kv.value().as<const char*>());
+  }
+  (void)own_key;
+}
+
+LsStatus localImportFromJson(const char* json, size_t len, LsStore** out_store,
+                             char* err, size_t err_size) {
+  if (!json || !out_store) return LS_ERR_BAD_ARG;
+  *out_store = nullptr;
+  if (err && err_size) err[0] = '\0';
+  JsonDocument doc(&s_alloc);
+  if (deserializeJson(doc, json, len) != DeserializationError::Ok) {
+    if (err && err_size) snprintf(err, err_size, "json");
+    return LS_ERR_CORRUPT;
+  }
+  if ((doc["format_version"] | 0) != (int)LS_FORMAT_VERSION) {
+    if (err && err_size) snprintf(err, err_size, "format_version");
+    return LS_ERR_BAD_ARG;
+  }
+  const char* inv = doc["inventory_id"] | "";
+  if (strlen(inv) != LS_INV_ID_CHARS) {
+    if (err && err_size) snprintf(err, err_size, "inventory_id");
+    return LS_ERR_BAD_ARG;
+  }
+  JsonArrayConst vendors = doc["vendors"].as<JsonArrayConst>();
+  JsonArrayConst filaments = doc["filaments"].as<JsonArrayConst>();
+  JsonArrayConst spools = doc["spools"].as<JsonArrayConst>();
+  JsonArrayConst fields = doc["field_definitions"].as<JsonArrayConst>();
+  if (vendors.isNull() || filaments.isNull() || spools.isNull()) {
+    if (err && err_size) snprintf(err, err_size, "lists");
+    return LS_ERR_BAD_ARG;
+  }
+  if (vendors.size() > LS_MAX_VENDORS || filaments.size() > LS_MAX_FILAMENTS ||
+      spools.size() > LS_MAX_ACTIVE_SPOOLS || fields.size() > LS_MAX_FIELD_DEFS) {
+    if (err && err_size) snprintf(err, err_size, "limit");
+    return LS_ERR_LIMIT;
+  }
+  LsStore* st = (LsStore*)heap_caps_malloc(sizeof(LsStore), MALLOC_CAP_SPIRAM);
+  if (!st) st = (LsStore*)malloc(sizeof(LsStore));
+  if (!st) {
+    if (err && err_size) snprintf(err, err_size, "LS-14");
+    return LS_ERR_FULL;
+  }
+  memset(st, 0, sizeof(LsStore));
+  lsStoreInit(st, inv, 0);
+
+  int i = 0;
+  for (JsonObjectConst vj : vendors) {
+    LsVendorRec v = {};
+    v.id = (uint32_t)(vj["id"] | 0);
+    if (!v.id) { fail(err, err_size, "vendor.id", i); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+    const char* key = vj["extra"]["ss_key"] | vj["ss_key"] | "";
+    if (key[0]) snprintf(v.ss_key, sizeof(v.ss_key), "%s", key);
+    else makeKey(vj["name"] | "", v.id * 31u + 7u, v.ss_key);
+    snprintf(v.name, sizeof(v.name), "%s", vj["name"] | "");
+    if (vj["empty_spool_weight"].is<float>()) {
+      v.valid |= LS_VENV_EMPTY_SPOOL_WEIGHT;
+      v.empty_spool_weight = vj["empty_spool_weight"] | 0.0f;
+    }
+    if (vj["extra"].is<JsonObjectConst>()) readExtra(&v.extra, vj["extra"].as<JsonObjectConst>(), v.ss_key);
+    if (lsStoreAddVendor(st, v) != LS_OK) { fail(err, err_size, "vendor", i); heap_caps_free(st); return LS_ERR_LIMIT; }
+    i++;
+  }
+  i = 0;
+  for (JsonObjectConst fj : filaments) {
+    LsFilamentRec f = {};
+    f.id = (uint32_t)(fj["id"] | 0);
+    if (!f.id) { fail(err, err_size, "filament.id", i); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+    const char* key = fj["extra"]["ss_key"] | "";
+    if (key[0]) snprintf(f.ss_key, sizeof(f.ss_key), "%s", key);
+    else makeKey(fj["name"] | "", f.id * 37u + 11u, f.ss_key);
+    f.vendor_id = (uint32_t)(fj["vendor"]["id"] | 0);
+    snprintf(f.name, sizeof(f.name), "%s", fj["name"] | "");
+    snprintf(f.material, sizeof(f.material), "%s", fj["material"] | "");
+    snprintf(f.article_number, sizeof(f.article_number), "%s", fj["article_number"] | "");
+    snprintf(f.external_id, sizeof(f.external_id), "%s", fj["external_id"] | "");
+    snprintf(f.color_hex, sizeof(f.color_hex), "%s", fj["color_hex"] | "");
+    snprintf(f.multi_color_hexes, sizeof(f.multi_color_hexes), "%s", fj["multi_color_hexes"] | "");
+    snprintf(f.multi_color_direction, sizeof(f.multi_color_direction), "%s", fj["multi_color_direction"] | "");
+    f.density = fj["density"] | 0.0f;
+    f.diameter = fj["diameter"] | 1.75f;
+    if (fj["price"].is<float>()) { f.valid |= LS_FILV_PRICE; f.price = fj["price"] | 0.0f; }
+    if (fj["weight"].is<float>()) { f.valid |= LS_FILV_WEIGHT; f.weight = fj["weight"] | 0.0f; }
+    if (fj["spool_weight"].is<float>()) { f.valid |= LS_FILV_SPOOL_WEIGHT; f.spool_weight = fj["spool_weight"] | 0.0f; }
+    if (fj["settings_extruder_temp"].is<int>()) { f.valid |= LS_FILV_EXTRUDER_TEMP; f.extruder_temp = (int16_t)(fj["settings_extruder_temp"] | 0); }
+    if (fj["settings_bed_temp"].is<int>()) { f.valid |= LS_FILV_BED_TEMP; f.bed_temp = (int16_t)(fj["settings_bed_temp"] | 0); }
+    if (fj["extra"].is<JsonObjectConst>()) readExtra(&f.extra, fj["extra"].as<JsonObjectConst>(), f.ss_key);
+    if (lsStoreAddFilament(st, f) != LS_OK) { fail(err, err_size, "filament", i); heap_caps_free(st); return LS_ERR_LIMIT; }
+    i++;
+  }
+  i = 0;
+  for (JsonObjectConst sj : spools) {
+    LsSpoolRec s = {};
+    s.id = (uint32_t)(sj["id"] | 0);
+    if (!s.id) { fail(err, err_size, "spool.id", i); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+    const char* key = sj["extra"]["ss_key"] | "";
+    if (key[0]) snprintf(s.ss_key, sizeof(s.ss_key), "%s", key);
+    else makeKey(sj["id"] | "", s.id * 41u + 13u, s.ss_key);
+    const uint32_t fil_id = (uint32_t)(sj["filament"]["id"] | 0);
+    if (fil_id) { s.filament_id = fil_id; s.valid |= LS_SPV_FILAMENT; }
+    if (sj["remaining_weight"].is<float>()) { s.valid |= LS_SPV_REMAINING; s.remaining_weight = sj["remaining_weight"] | 0.0f; }
+    if (sj["initial_weight"].is<float>()) { s.valid |= LS_SPV_INITIAL; s.initial_weight = sj["initial_weight"] | 0.0f; }
+    if (sj["spool_weight"].is<float>()) { s.valid |= LS_SPV_SPOOL_WEIGHT; s.spool_weight = sj["spool_weight"] | 0.0f; }
+    s.registered = parseTime(sj["registered"] | "");
+    if (s.registered) s.valid |= LS_SPV_REGISTERED;
+    s.first_used = parseTime(sj["first_used"] | "");
+    if (s.first_used) s.valid |= LS_SPV_FIRST_USED;
+    s.last_used = parseTime(sj["last_used"] | "");
+    if (s.last_used) s.valid |= LS_SPV_LAST_USED;
+    s.archived = (sj["archived"] | false) ? 1 : 0;
+    snprintf(s.location, sizeof(s.location), "%s", sj["location"] | "");
+    snprintf(s.lot_nr, sizeof(s.lot_nr), "%s", sj["lot_nr"] | "");
+    for (JsonObjectConst tj : sj["tags"].as<JsonArrayConst>()) {
+      if (s.tag_count >= LS_MAX_TAGS_PER_SPOOL) break;
+      const char* uid = tj["uid"] | "";
+      if (!uid[0]) continue;
+      snprintf(s.tags[s.tag_count].uid, sizeof(s.tags[s.tag_count].uid), "%s", uid);
+      s.tags[s.tag_count].format = strcmp(tj["format"] | "", "bambu") == 0 ? LS_TAGFMT_BAMBU : LS_TAGFMT_NTAG;
+      s.tag_count++;
+    }
+    if (sj["extra"].is<JsonObjectConst>()) readExtra(&s.extra, sj["extra"].as<JsonObjectConst>(), s.ss_key);
+    if (lsStoreAddSpool(st, s) != LS_OK) { fail(err, err_size, "spool", i); heap_caps_free(st); return LS_ERR_LIMIT; }
+    i++;
+  }
+  i = 0;
+  for (JsonObjectConst dj : fields) {
+    LsFieldDef fd = {};
+    fd.id = (uint32_t)(dj["id"] | (i + 1));
+    const char* tg = dj["target"] | "spool";
+    fd.target = !strcmp(tg, "filament") ? LS_TYPE_FILAMENT :
+                !strcmp(tg, "vendor") ? LS_TYPE_VENDOR : LS_TYPE_SPOOL;
+    snprintf(fd.key, sizeof(fd.key), "%s", dj["key"] | "");
+    snprintf(fd.name, sizeof(fd.name), "%s", dj["name"] | "");
+    const char* ft = dj["field_type"] | "text";
+    fd.field_type = !strcmp(ft, "int") ? LS_FT_INT : !strcmp(ft, "float") ? LS_FT_FLOAT :
+                    !strcmp(ft, "bool") ? LS_FT_BOOL : LS_FT_TEXT;
+    snprintf(fd.default_value, sizeof(fd.default_value), "%s", dj["default_value"] | "");
+    if (!fd.key[0]) { fail(err, err_size, "field.key", i); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+    if (lsStoreAddFieldDef(st, fd) != LS_OK) { fail(err, err_size, "field", i); heap_caps_free(st); return LS_ERR_LIMIT; }
+    i++;
+  }
+  *out_store = st;
+  return LS_OK;
+}
