@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "services/local_spoolman.h"
 #include "services/local_storage.h"
 
 // Device glue of the local inventory storage layer (P2): esp_partition for
@@ -23,3 +24,12 @@ LsStatus localStorageAppendEntry(const uint8_t* entry, size_t len);
 bool localStorageTestRequestSetup();
 bool localStorageTestRequestState();
 size_t localStorageTestJson(char* out, size_t n);
+
+// The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
+// Runs under the storage lock; status is written to *status.
+bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status);
+
+// Active (non archived) spool count for the connection screen.
+int32_t localStorageActiveSpoolCount();
+// Highest active spool id, 0 for an empty inventory (list stamp witness).
+int32_t localStorageWitnessSpoolId();

@@ -5,6 +5,8 @@
 #include "services/backend_http.h"
 #include "services/time_service.h"
 #include "services/user_agent_rules.h"
+#include <esp_heap_caps.h>
+#include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "http_progress.h"
 #include "tag_uid.h"
@@ -30,6 +32,55 @@
 static bool hasBaseUrl(const char* base_url) {
   return base_url && strlen(base_url) > 4;
 }
+
+// The local profile weiche: requests to BP_LOCAL_URL are answered by the
+// on-scale Spoolman emulator instead of HTTP. The response buffer lives in
+// PSRAM (a list answer is far below it: the picker shows at most 50 spools).
+#define LS_LOCAL_BUF_SIZE 98304u
+
+static char* s_local_buf = nullptr;
+
+static char* localBuf() {
+  if (!s_local_buf) s_local_buf = (char*)heap_caps_malloc(LS_LOCAL_BUF_SIZE, MALLOC_CAP_SPIRAM);
+  return s_local_buf;
+}
+
+static bool spoolmanIsLocal(const char* base_url) {
+  return base_url && strncmp(base_url, BP_LOCAL_URL, sizeof(BP_LOCAL_URL) - 1) == 0;
+}
+
+static int spoolmanLocal(const char* method, const String& url, const String& body,
+                         char* out, size_t out_size) {
+  const char* p = url.c_str() + (sizeof(BP_LOCAL_URL) - 1);
+  const char* q = strchr(p, '?');
+  char path[192];
+  if (q) {
+    size_t n = (size_t)(q - p);
+    if (n >= sizeof(path)) n = sizeof(path) - 1;
+    memcpy(path, p, n);
+    path[n] = '\0';
+  } else {
+    snprintf(path, sizeof(path), "%s", p);
+  }
+  LsSpoolmanReq req = { method, path, q ? q + 1 : nullptr,
+                        (const uint8_t*)body.c_str(), body.length() };
+  int status = 500;
+  if (!localStorageHandle(req, out, out_size, &status)) status = 500;
+  return status;
+}
+
+// A minimal Stream over the emulator answer, so spoolmanGetStreamed() can
+// feed the same body reader it feeds over HTTP.
+class SpoolmanMemStream : public Stream {
+ public:
+  const char* data;
+  size_t len;
+  size_t pos;
+  int available() override { return (int)(len - pos); }
+  int read() override { return pos < len ? (int)(uint8_t)data[pos++] : -1; }
+  int peek() override { return pos < len ? (int)(uint8_t)data[pos] : -1; }
+  size_t write(uint8_t) override { return 0; }
+};
 
 // Every request to Spoolman starts here, so the access the user set up goes
 // out with each of them. Only in Spoolman mode: BamBuddy reaches the Spoolman
@@ -63,6 +114,10 @@ static void smBegin(BackendHttp& http, const String& url) {
 }
 
 static int patchJson(const String& url, const String& body, uint32_t timeout_ms) {
+  if (url.startsWith(BP_LOCAL_URL)) {
+    char* buf = localBuf();
+    return buf ? spoolmanLocal("PATCH", url, body, buf, LS_LOCAL_BUF_SIZE) : -1;
+  }
   BackendHttp http;
   smBegin(http, url);
   http.addHeader("Content-Type", "application/json");
@@ -73,6 +128,10 @@ static int patchJson(const String& url, const String& body, uint32_t timeout_ms)
 }
 
 static int putJson(const String& url, const String& body, uint32_t timeout_ms) {
+  if (url.startsWith(BP_LOCAL_URL)) {
+    char* buf = localBuf();
+    return buf ? spoolmanLocal("PUT", url, body, buf, LS_LOCAL_BUF_SIZE) : -1;
+  }
   BackendHttp http;
   smBegin(http, url);
   http.addHeader("Content-Type", "application/json");
@@ -83,6 +142,10 @@ static int putJson(const String& url, const String& body, uint32_t timeout_ms) {
 }
 
 static int postJson(const String& url, const String& body, uint32_t timeout_ms) {
+  if (url.startsWith(BP_LOCAL_URL)) {
+    char* buf = localBuf();
+    return buf ? spoolmanLocal("POST", url, body, buf, LS_LOCAL_BUF_SIZE) : -1;
+  }
   BackendHttp http;
   smBegin(http, url);
   http.addHeader("Content-Type", "application/json");
@@ -101,6 +164,17 @@ static int postJsonDoc(const String& url, const String& body, JsonDocument& doc,
                        uint32_t timeout_ms, DeserializationError* out_err) {
   if (out_err) *out_err = DeserializationError::Ok;
 
+  if (url.startsWith(BP_LOCAL_URL)) {
+    char* buf = localBuf();
+    if (!buf) return -1;
+    const int code = spoolmanLocal("POST", url, body, buf, LS_LOCAL_BUF_SIZE);
+    if (code == 200 || code == 201) {
+      DeserializationError e = deserializeJson(doc, buf);
+      if (out_err) *out_err = e;
+    }
+    return code;
+  }
+
   BackendHttp http;
   smBegin(http, url);
   http.addHeader("Content-Type", "application/json");
@@ -117,6 +191,10 @@ static int postJsonDoc(const String& url, const String& body, JsonDocument& doc,
 }
 
 static int deleteReq(const String& url, uint32_t timeout_ms) {
+  if (url.startsWith(BP_LOCAL_URL)) {
+    char* buf = localBuf();
+    return buf ? spoolmanLocal("DELETE", url, String(), buf, LS_LOCAL_BUF_SIZE) : -1;
+  }
   BackendHttp http;
   smBegin(http, url);
   http.setTimeout(timeout_ms);
@@ -128,6 +206,16 @@ static int deleteReq(const String& url, uint32_t timeout_ms) {
 static int getJson(const String& url, JsonDocument& doc, uint32_t timeout_ms,
                    JsonDocument* filter, DeserializationError* out_err) {
   if (out_err) *out_err = DeserializationError::Ok;
+
+  if (url.startsWith(BP_LOCAL_URL)) {
+    char* buf = localBuf();
+    if (!buf) return -1;
+    const int code = spoolmanLocal("GET", url, String(), buf, LS_LOCAL_BUF_SIZE);
+    if (code != 200) return code;
+    DeserializationError e = deserializeJson(doc, buf);
+    if (out_err) *out_err = e;
+    return e ? -2 : 200;
+  }
 
   BackendHttp http;
   smBegin(http, url);
@@ -161,6 +249,17 @@ static int getJson(const String& url, JsonDocument& doc, uint32_t timeout_ms,
 int spoolmanGetStreamed(const char* base_url, const char* path, uint32_t timeout_ms,
                         SpoolmanBodyReader read, void* ctx) {
   if (!hasBaseUrl(base_url) || !path || !read) return -1;
+  if (spoolmanIsLocal(base_url)) {
+    char* buf = localBuf();
+    if (!buf) return -1;
+    const int code = spoolmanLocal("GET", String(base_url) + path, String(), buf, LS_LOCAL_BUF_SIZE);
+    if (code != 200) return code;
+    SpoolmanMemStream ms;
+    ms.data = buf;
+    ms.len = strlen(buf);
+    ms.pos = 0;
+    return read(ms, ctx) ? 200 : -2;
+  }
   BackendHttp http;
   smBegin(http, String(base_url) + path);
   http.setTimeout(timeout_ms);
@@ -272,6 +371,10 @@ int spoolmanFindSpoolByExtraField(const char* base_url, const char* key, const c
 
 int spoolmanHasTagApi(const char* base_url, uint32_t timeout_ms) {
   if (!hasBaseUrl(base_url)) return -1;
+  if (spoolmanIsLocal(base_url)) {
+    char* buf = localBuf();
+    return buf ? spoolmanLocal("GET", String(base_url) + "/api/v1/tag/reader", String(), buf, LS_LOCAL_BUF_SIZE) : -1;
+  }
   // The reader registry is the cheapest thing to ask for: it takes no
   // parameters, changes nothing, and answers an empty list on a server that
   // has the feature and 404 on one that does not. Asking /api/v1/info instead
@@ -355,6 +458,10 @@ int spoolmanGetSpoolFieldsJson(const char* base_url, JsonDocument& doc,
 
 int spoolmanGetHealthCode(const char* base_url, uint32_t timeout_ms) {
   if (!hasBaseUrl(base_url)) return -1;
+  if (spoolmanIsLocal(base_url)) {
+    char* buf = localBuf();
+    return buf ? spoolmanLocal("GET", String(base_url) + "/api/v1/health", String(), buf, LS_LOCAL_BUF_SIZE) : -1;
+  }
 
   BackendHttp http;
   smBegin(http, String(base_url) + "/api/v1/health");
@@ -379,6 +486,17 @@ bool spoolmanIsReachable(const char* base_url, uint32_t timeout_ms) {
 bool spoolmanGetVersion(const char* base_url, char* out_version, size_t out_size, uint32_t timeout_ms) {
   if (out_version && out_size > 0) out_version[0] = '\0';
   if (!hasBaseUrl(base_url) || !out_version || out_size == 0) return false;
+  if (spoolmanIsLocal(base_url)) {
+    char* buf = localBuf();
+    if (!buf) return false;
+    const int code = spoolmanLocal("GET", String(base_url) + "/api/v1/info", String(), buf, LS_LOCAL_BUF_SIZE);
+    if (code != 200) return false;
+    JsonDocument doc;
+    if (deserializeJson(doc, buf)) return false;
+    strncpy(out_version, doc["version"] | "?", out_size - 1);
+    out_version[out_size - 1] = '\0';
+    return true;
+  }
 
   BackendHttp http;
   smBegin(http, String(base_url) + "/api/v1/info");
@@ -419,6 +537,7 @@ int spoolmanGetBaseUrlSetting(const char* base_url, char* out, size_t out_size,
 
 int spoolmanCountActiveSpools(const char* base_url, uint32_t timeout_ms) {
   if (!hasBaseUrl(base_url)) return -1;
+  if (spoolmanIsLocal(base_url)) return localStorageActiveSpoolCount();
 
   // Spoolman reports the total in a header, so asking for a single spool is
   // enough: about 1 kB instead of the whole inventory, which is 176 kB with
@@ -450,6 +569,11 @@ int spoolmanInventoryStamp(const char* base_url, int* out_count, int* out_witnes
   if (out_count)      *out_count = -1;
   if (out_witness_id) *out_witness_id = 0;
   if (!hasBaseUrl(base_url) || !out_count || !out_witness_id) return -1;
+  if (spoolmanIsLocal(base_url)) {
+    *out_count = localStorageActiveSpoolCount();
+    *out_witness_id = localStorageWitnessSpoolId();
+    return 200;
+  }
 
   // The same small request as the count above, sorted so the one spool that
   // comes back is the newest: a spool added and another archived leaves the
@@ -495,6 +619,26 @@ int spoolmanCreateSpool(const char* base_url, int filament_id, float initial_wei
                         float spool_weight, float remaining_weight, int* out_spool_id, uint32_t timeout_ms) {
   if (out_spool_id) *out_spool_id = 0;
   if (!hasBaseUrl(base_url) || filament_id <= 0) return -1;
+
+  char lbody[256];
+  if (spool_weight > 0.0f)
+    snprintf(lbody, sizeof(lbody),
+      "{\"filament_id\":%d,\"initial_weight\":%.0f,\"spool_weight\":%.0f,\"remaining_weight\":%.0f}",
+      filament_id, initial_weight, spool_weight, remaining_weight);
+  else
+    snprintf(lbody, sizeof(lbody),
+      "{\"filament_id\":%d,\"initial_weight\":%.0f,\"remaining_weight\":%.0f}",
+      filament_id, initial_weight, remaining_weight);
+  if (spoolmanIsLocal(base_url)) {
+    char* buf = localBuf();
+    if (!buf) return -1;
+    const int code = spoolmanLocal("POST", String(base_url) + "/api/v1/spool", String(lbody), buf, LS_LOCAL_BUF_SIZE);
+    if ((code == 200 || code == 201) && out_spool_id) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, buf)) *out_spool_id = doc["id"] | 0;
+    }
+    return code;
+  }
 
   BackendHttp http;
   smBegin(http, String(base_url) + "/api/v1/spool");

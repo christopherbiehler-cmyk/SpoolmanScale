@@ -43,6 +43,8 @@ static char    s_sm_bind[64]    = "";   // the address the secret was entered fo
 void backendComposeBase(char* out, size_t n, const char* host) {
   if (!out || n == 0) return;
   if (!host || !host[0])                     out[0] = '\0';
+  // The local inventory pseudo address stays as it is: no http:// in front.
+  else if (strncmp(host, "local://", 8) == 0) snprintf(out, n, "%s", host);
   else if (strncasecmp(host, "https://", 8) == 0) snprintf(out, n, "%s", host);
   else                                       snprintf(out, n, "http://%s", host);
 }

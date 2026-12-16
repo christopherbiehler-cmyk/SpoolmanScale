@@ -25,8 +25,13 @@ enum BackendProfileId : uint8_t {
   BP_SPOOLMAN = 0,
   BP_OTHER    = 1,
   BP_SPOOLY   = 2,
+  BP_LOCAL    = 3,
   BP_COUNT
 };
+
+// The local inventory profile (P3): a fixed pseudo address without a scheme.
+// The Spoolman transport answers requests to it from the on-scale store.
+#define BP_LOCAL_URL "local://inventory"
 
 struct BackendProfile {
   uint8_t     id;

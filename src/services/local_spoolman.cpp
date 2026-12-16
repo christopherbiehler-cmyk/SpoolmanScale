@@ -1,0 +1,794 @@
+#include "services/local_spoolman.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "services/local_spoolman_json.h"
+
+// ------------------------------------------------------------
+//  Query / body helpers
+// ------------------------------------------------------------
+
+// Returns a pointer to a NUL-terminated copy of the value of key in a
+// query string ("a=b&c=d"), or null. No percent decoding (UIDs are hex).
+static const char* qsGet(const char* query, const char* key) {
+  static char val[80];
+  if (!query || !key) return nullptr;
+  const size_t klen = strlen(key);
+  const char* p = query;
+  while (*p) {
+    if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+      const char* v = p + klen + 1;
+      size_t i = 0;
+      while (v[i] && v[i] != '&' && i + 1 < sizeof(val)) { val[i] = v[i]; i++; }
+      val[i] = '\0';
+      return val;
+    }
+    const char* amp = strchr(p, '&');
+    if (!amp) break;
+    p = amp + 1;
+  }
+  return nullptr;
+}
+
+// Reads a JSON number at the first top-level key (loose, no nested search).
+static float bodyNum(const uint8_t* body, size_t len, const char* key, bool* present) {
+  *present = false;
+  char pat[48];
+  snprintf(pat, sizeof(pat), "\"%s\"", key);
+  const char* s = (const char*)body;
+  const char* end = s + len;
+  const char* k = strstr(s, pat);
+  if (!k) return 0.0f;
+  const char* colon = strchr(k + strlen(pat), ':');
+  if (!colon || colon >= end) return 0.0f;
+  *present = true;
+  return (float)atof(colon + 1);
+}
+
+static bool bodyStr(const uint8_t* body, size_t len, const char* key, char* out, size_t out_size) {
+  out[0] = '\0';
+  char pat[48];
+  snprintf(pat, sizeof(pat), "\"%s\"", key);
+  const char* s = (const char*)body;
+  const char* end = s + len;
+  const char* k = strstr(s, pat);
+  if (!k) return false;
+  const char* colon = strchr(k + strlen(pat), ':');
+  if (!colon || colon >= end) return false;
+  const char* q = strchr(colon, '"');
+  if (!q || q >= end) return false;
+  const char* q2 = strchr(q + 1, '"');
+  if (!q2 || q2 >= end) return false;
+  size_t n = (size_t)(q2 - q - 1);
+  if (n >= out_size) n = out_size - 1;
+  memcpy(out, q + 1, n);
+  out[n] = '\0';
+  return true;
+}
+
+static bool bodyBool(const uint8_t* body, size_t len, const char* key, bool* out) {
+  char h[8];
+  if (!bodyStr(body, len, key, h, sizeof(h))) {
+    // "archived": true
+    char pat[48];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char* s = (const char*)body;
+    const char* k = strstr(s, pat);
+    if (!k) return false;
+    const char* colon = strchr(k + strlen(pat), ':');
+    if (!colon) return false;
+    *out = strstr(colon, "true") != nullptr;
+    return true;
+  }
+  *out = strcmp(h, "true") == 0 || strcmp(h, "1") == 0;
+  return true;
+}
+
+static bool bodyRevSeq(const uint8_t* body, size_t len, uint32_t* out) {
+  bool present = false;
+  const float v = bodyNum(body, len, "rev_seq", &present);
+  if (!present) return false;
+  *out = (uint32_t)v;
+  return true;
+}
+
+// Whether the query asks for archived spools.
+static bool qAllowArchived(const char* query) {
+  const char* v = qsGet(query, "allow_archived");
+  return v && strcmp(v, "true") == 0;
+}
+
+// ------------------------------------------------------------
+//  Lookups
+// ------------------------------------------------------------
+
+static int spoolSlotFor(const LsStore* s, uint32_t id) { return lsStoreFindSpoolById(s, id); }
+
+static void lookupFilamentVendor(const LsStore* s, uint32_t filament_id, LsFilamentRec* f, LsVendorRec* v) {
+  f->id = 0;
+  v->id = 0;
+  const int fs = lsStoreFindFilamentById(s, filament_id);
+  if (fs < 0) return;
+  (void)lsStoreGetFilament(s, fs, *f);
+  const int vs = lsStoreFindVendorById(s, f->vendor_id);
+  if (vs >= 0) (void)lsStoreGetVendor(s, vs, *v);
+}
+
+// ------------------------------------------------------------
+//  Errors
+// ------------------------------------------------------------
+
+static char s_last_code[6] = "";
+
+void lsSpoolmanLastError(const LsSpoolmanCtx& ctx, char code[6]) {
+  (void)ctx;
+  if (!code) return;
+  memcpy(code, s_last_code, 5);
+  code[5] = '\0';
+}
+
+static void setErr(const char* code) {
+  if (code) snprintf(s_last_code, sizeof(s_last_code), "%s", code);
+  else s_last_code[0] = '\0';
+}
+
+static int err(Jw* w, int status, const char* code, const char* msg) {
+  setErr(code);
+  jwRaw(w, "{\"message\":\"");
+  jwStr(w, msg ? msg : "");
+  jwRaw(w, "\",\"code\":\"");
+  jwRaw(w, code ? code : "");
+  jwRaw(w, "\"}");
+  return status;
+}
+
+// ------------------------------------------------------------
+//  Handle
+// ------------------------------------------------------------
+
+int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* out, size_t out_size) {
+  Jw w;
+  jwInit(&w, out, out_size);
+  const char* method = req.method;
+  const char* path = req.path;
+  const char* query = req.query;
+  const uint8_t* body = req.body;
+  const size_t body_len = req.body_len;
+  if (!ctx.store || !method || !path || !out || out_size == 0) return err(&w, 500, "LS-14", "store missing");
+  const bool get = strcmp(method, "GET") == 0;
+  const bool post = strcmp(method, "POST") == 0;
+  const bool patch = strcmp(method, "PATCH") == 0;
+  const bool put = strcmp(method, "PUT") == 0;
+  const bool del = strcmp(method, "DELETE") == 0;
+  (void)del;
+
+  // --- health / info ---
+  if (!strcmp(path, "/api/v1/health")) {
+    jwRaw(&w, "{}");
+    return 200;
+  }
+  if (!strcmp(path, "/api/v1/info")) {
+    jwRaw(&w, "{\"version\":\"0.27.0\",\"server\":{\"name\":\"SpoolmanScale\",\"version\":\"0.27.0\"}}");
+    return 200;
+  }
+  if (!strcmp(path, "/api/v1/setting/base_url")) {
+    if (!get) return err(&w, 501, "", "not built");
+    jwRaw(&w, "{\"value\":\"\\\"\\\"\"}");
+    return 200;
+  }
+
+  // --- field definitions ---
+  if (!strncmp(path, "/api/v1/field/", 14)) {
+    const char* rest = path + 14;
+    if (get) {
+      // GET /api/v1/field/{target}
+      uint8_t target = LS_TYPE_NONE;
+      if (!strcmp(rest, "spool")) target = LS_TYPE_SPOOL;
+      else if (!strcmp(rest, "filament")) target = LS_TYPE_FILAMENT;
+      else if (!strcmp(rest, "vendor")) target = LS_TYPE_VENDOR;
+      else return err(&w, 404, "", "unknown field target");
+      jwCh(&w, '[');
+      bool first = true;
+      for (uint32_t i = 0; i < LS_MAX_FIELD_DEFS; i++) {
+        LsFieldDef fd;
+        if (lsStoreGetFieldDef(ctx.store, (int)i, fd) != LS_OK) continue;
+        if (fd.target != target) continue;
+        if (!first) jwCh(&w, ',');
+        first = false;
+        jwCh(&w, '{');
+        jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, fd.key); jwCh(&w, ',');
+        jwStr(&w, "name"); jwCh(&w, ':'); jwStr(&w, fd.name); jwCh(&w, ',');
+        jwStr(&w, "field_type"); jwCh(&w, ':');
+        jwStr(&w, fd.field_type == LS_FT_INT ? "int" : fd.field_type == LS_FT_FLOAT ? "float" :
+                    fd.field_type == LS_FT_BOOL ? "bool" : "text");
+        jwCh(&w, ',');
+        jwStr(&w, "default_value"); jwCh(&w, ':'); jwStr(&w, fd.default_value);
+        jwCh(&w, '}');
+      }
+      jwCh(&w, ']');
+      return 200;
+    }
+    if (post) {
+      // POST /api/v1/field/{target}/{key}
+      const char* slash = strchr(rest, '/');
+      if (!slash) return err(&w, 404, "", "unknown field");
+      char target[16];
+      const size_t tn = (size_t)(slash - rest);
+      if (tn >= sizeof(target)) return err(&w, 404, "", "unknown field");
+      memcpy(target, rest, tn);
+      target[tn] = '\0';
+      const char* key = slash + 1;
+      uint8_t tgt = LS_TYPE_NONE;
+      if (!strcmp(target, "spool")) tgt = LS_TYPE_SPOOL;
+      else if (!strcmp(target, "filament")) tgt = LS_TYPE_FILAMENT;
+      else if (!strcmp(target, "vendor")) tgt = LS_TYPE_VENDOR;
+      else return err(&w, 404, "", "unknown field target");
+      LsFieldDef fd = {};
+      fd.target = tgt;
+      fd.field_type = LS_FT_TEXT;
+      fd.rev_seq = ctx.store->seq;
+      fd.updated_at = ctx.store->seq ? ctx.store->seq : 0;
+      if (!key[0] || strlen(key) >= LS_FIELDDEF_KEY_MAX) return err(&w, 422, "", "bad field key");
+      snprintf(fd.key, sizeof(fd.key), "%s", key);
+      char name[LS_FIELDDEF_NAME_MAX];
+      if (!bodyStr(body, body_len, "name", name, sizeof(name))) snprintf(name, sizeof(name), "%s", key);
+      snprintf(fd.name, sizeof(fd.name), "%s", name);
+      char defv[LS_FIELDDEF_DEFAULT_MAX];
+      if (bodyStr(body, body_len, "default_value", defv, sizeof(defv))) snprintf(fd.default_value, sizeof(fd.default_value), "%s", defv);
+      else snprintf(fd.default_value, sizeof(fd.default_value), "\"\"");
+      // field id: number of existing field defs + 1
+      uint32_t nid = 0;
+      for (uint32_t i = 0; i < LS_MAX_FIELD_DEFS; i++) {
+        LsFieldDef t;
+        if (lsStoreGetFieldDef(ctx.store, (int)i, t) == LS_OK && t.id >= nid) nid = t.id + 1;
+      }
+      fd.id = nid ? nid : 1;
+      uint8_t rec[LS_FIELD_DEF_RECORD_BYTES];
+      if (lsFieldDefEncode(fd, rec, sizeof(rec)) != LS_OK) return err(&w, 500, "LS-14", "encode");
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_NEW_FIELD_DEF;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = rec;
+      ev.payload_len = sizeof(rec);
+      uint8_t ent[LS_ENTRY_OVERHEAD + LS_FIELD_DEF_RECORD_BYTES];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
+        return err(&w, 500, "LS-14", "commit failed");
+      jwCh(&w, '{');
+      jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, fd.key);
+      jwCh(&w, '}');
+      return 200;
+    }
+    return err(&w, 404, "", "unknown field route");
+  }
+
+  // --- location ---
+  if (!strcmp(path, "/api/v1/location")) {
+    jwCh(&w, '[');
+    bool first = true;
+    char seen[LS_MAX_ACTIVE_SPOOLS][LS_SPOOL_LOCATION_MAX];
+    uint32_t nseen = 0;
+    for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+      LsSpoolRec s;
+      if (lsStoreGetSpool(ctx.store, (int)i, s) != LS_OK) continue;
+      if (!s.location[0]) continue;
+      bool dup = false;
+      for (uint32_t j = 0; j < nseen; j++) if (!strcmp(seen[j], s.location)) { dup = true; break; }
+      if (dup) continue;
+      snprintf(seen[nseen++], LS_SPOOL_LOCATION_MAX, "%s", s.location);
+      if (!first) jwCh(&w, ',');
+      first = false;
+      jwStr(&w, s.location);
+    }
+    jwCh(&w, ']');
+    return 200;
+  }
+
+  // --- native tags ---
+  if (!strcmp(path, "/api/v1/tag/reader")) {
+    jwRaw(&w, "[]");
+    return 200;
+  }
+  if (!strcmp(path, "/api/v1/tag/scan")) {
+    if (!post) return err(&w, 405, "", "POST only");
+    char uid[LS_TAG_UID_CHARS];
+    if (!bodyStr(body, body_len, "uid", uid, sizeof(uid))) return err(&w, 422, "", "uid missing");
+    const int slot = lsStoreFindSpoolByTag(ctx.store, uid);
+    jwCh(&w, '{');
+    if (slot >= 0) {
+      LsSpoolRec s;
+      LsFilamentRec f;
+      LsVendorRec v;
+      (void)lsStoreGetSpool(ctx.store, slot, s);
+      lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+      jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwU(&w, s.id); jwCh(&w, ',');
+      jwStr(&w, "spool"); jwCh(&w, ':'); jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+    } else {
+      jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwRaw(&w, "null");
+    }
+    jwCh(&w, '}');
+    return 200;
+  }
+
+  // --- vendor ---
+  if (!strcmp(path, "/api/v1/vendor")) {
+    if (get) {
+      jwCh(&w, '[');
+      bool first = true;
+      for (uint32_t i = 0; i < LS_MAX_VENDORS; i++) {
+        LsVendorRec v;
+        if (lsStoreGetVendor(ctx.store, (int)i, v) != LS_OK) continue;
+        if (!first) jwCh(&w, ',');
+        first = false;
+        jwVendor(&w, v);
+      }
+      jwCh(&w, ']');
+      return 200;
+    }
+    if (post) {
+      char name[LS_VENDOR_NAME_MAX];
+      if (!bodyStr(body, body_len, "name", name, sizeof(name)) || !name[0])
+        return err(&w, 422, "", "name missing");
+      LsVendorRec v = {};
+      v.name[0] = '\0';
+      snprintf(v.name, sizeof(v.name), "%s", name);
+      bool p = false;
+      const float ew = bodyNum(body, body_len, "empty_spool_weight", &p);
+      if (p && ew > 0) { v.valid |= LS_VENV_EMPTY_SPOOL_WEIGHT; v.empty_spool_weight = ew; }
+      uint32_t nid = 0;
+      for (uint32_t i = 0; i < LS_MAX_VENDORS; i++) {
+        LsVendorRec t;
+        if (lsStoreGetVendor(ctx.store, (int)i, t) == LS_OK && t.id >= nid) nid = t.id + 1;
+      }
+      v.id = nid ? nid : 1;
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      v.rev_seq = seq;
+      v.updated_at = 0;
+      // unique key from the seq
+      lsKeyMake((uint64_t)seq * 7919u + 13u, v.ss_key);
+      uint8_t rec[LS_VENDOR_RECORD_BYTES];
+      if (lsVendorEncode(v, rec, sizeof(rec)) != LS_OK) return err(&w, 500, "LS-14", "encode");
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_NEW_VENDOR;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = rec;
+      ev.payload_len = sizeof(rec);
+      uint8_t ent[LS_ENTRY_OVERHEAD + LS_VENDOR_RECORD_BYTES];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
+        return err(&w, 500, "LS-14", "commit failed");
+      jwVendor(&w, v);
+      return 201;
+    }
+    return err(&w, 405, "", "method");
+  }
+  if (!strncmp(path, "/api/v1/vendor/", 15)) {
+    const uint32_t id = (uint32_t)atol(path + 15);
+    const int slot = lsStoreFindVendorById(ctx.store, id);
+    if (slot < 0) return err(&w, 404, "", "vendor not found");
+    LsVendorRec v;
+    (void)lsStoreGetVendor(ctx.store, slot, v);
+    if (get) { jwVendor(&w, v); return 200; }
+    if (patch) {
+      // empty_spool_weight only
+      LsVendorRec before = v, after = v;
+      bool p = false;
+      const float ew = bodyNum(body, body_len, "empty_spool_weight", &p);
+      if (p) { after.valid |= LS_VENV_EMPTY_SPOOL_WEIGHT; after.empty_spool_weight = ew; }
+      if (!ctx.commit) return err(&w, 501, "", "read only");
+      uint8_t pay[64];
+      size_t plen = 0;
+      if (!lsPatchEncodeVendor(before, after, pay, sizeof(pay), &plen)) return err(&w, 500, "LS-14", "patch");
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_FIELDS;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = pay;
+      ev.payload_len = (uint16_t)plen;
+      uint8_t ent[LS_ENTRY_OVERHEAD + 64];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      jwVendor(&w, after);
+      return 200;
+    }
+    return err(&w, 405, "", "method");
+  }
+
+  // --- filament ---
+  if (!strcmp(path, "/api/v1/filament")) {
+    if (get) {
+      jwCh(&w, '[');
+      bool first = true;
+      for (uint32_t i = 0; i < LS_MAX_FILAMENTS; i++) {
+        LsFilamentRec f;
+        LsVendorRec v;
+        if (lsStoreGetFilament(ctx.store, (int)i, f) != LS_OK) continue;
+        const int vs = lsStoreFindVendorById(ctx.store, f.vendor_id);
+        if (vs >= 0) (void)lsStoreGetVendor(ctx.store, vs, v);
+        if (!first) jwCh(&w, ',');
+        first = false;
+        jwFilament(&w, f, vs >= 0 ? &v : nullptr);
+      }
+      jwCh(&w, ']');
+      return 200;
+    }
+    if (post) {
+      LsFilamentRec f = {};
+      char name[LS_FIL_NAME_MAX], material[LS_FIL_MATERIAL_MAX];
+      if (!bodyStr(body, body_len, "name", name, sizeof(name)) || !name[0])
+        return err(&w, 422, "", "name missing");
+      snprintf(f.name, sizeof(f.name), "%s", name);
+      bodyStr(body, body_len, "material", material, sizeof(material));
+      snprintf(f.material, sizeof(f.material), "%s", material);
+      bool p = false;
+      f.vendor_id = (uint32_t)bodyNum(body, body_len, "vendor_id", &p);
+      if (!p) { float v2 = bodyNum(body, body_len, "vendor_id", &p); f.vendor_id = (uint32_t)v2; }
+      f.density = bodyNum(body, body_len, "density", &p);
+      f.diameter = bodyNum(body, body_len, "diameter", &p);
+      f.price = bodyNum(body, body_len, "price", &p);
+      if (p) f.valid |= LS_FILV_PRICE;
+      f.weight = bodyNum(body, body_len, "weight", &p);
+      if (p) f.valid |= LS_FILV_WEIGHT;
+      f.spool_weight = bodyNum(body, body_len, "spool_weight", &p);
+      if (p) f.valid |= LS_FILV_SPOOL_WEIGHT;
+      f.extruder_temp = (int16_t)bodyNum(body, body_len, "settings_extruder_temp", &p);
+      if (p) f.valid |= LS_FILV_EXTRUDER_TEMP;
+      f.bed_temp = (int16_t)bodyNum(body, body_len, "settings_bed_temp", &p);
+      if (p) f.valid |= LS_FILV_BED_TEMP;
+      char h[LS_FIL_EXTID_MAX];
+      if (bodyStr(body, body_len, "external_id", h, sizeof(h))) snprintf(f.external_id, sizeof(f.external_id), "%s", h);
+      if (bodyStr(body, body_len, "article_number", h, sizeof(h))) snprintf(f.article_number, sizeof(f.article_number), "%s", h);
+      if (bodyStr(body, body_len, "color_hex", h, sizeof(h))) snprintf(f.color_hex, sizeof(f.color_hex), "%s", h);
+      if (bodyStr(body, body_len, "multi_color_hexes", h, sizeof(h))) snprintf(f.multi_color_hexes, sizeof(f.multi_color_hexes), "%s", h);
+      if (bodyStr(body, body_len, "multi_color_direction", h, sizeof(h))) snprintf(f.multi_color_direction, sizeof(f.multi_color_direction), "%s", h);
+      lsFilamentApplyDefaults(&f);
+      uint32_t nid = 0;
+      for (uint32_t i = 0; i < LS_MAX_FILAMENTS; i++) {
+        LsFilamentRec t;
+        if (lsStoreGetFilament(ctx.store, (int)i, t) == LS_OK && t.id >= nid) nid = t.id + 1;
+      }
+      f.id = nid ? nid : 1;
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      f.rev_seq = seq;
+      lsKeyMake((uint64_t)seq * 7919u + 29u, f.ss_key);
+      uint8_t rec[LS_FILAMENT_RECORD_BYTES];
+      if (lsFilamentEncode(f, rec, sizeof(rec)) != LS_OK) return err(&w, 500, "LS-14", "encode");
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_NEW_FILAMENT;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = rec;
+      ev.payload_len = sizeof(rec);
+      uint8_t ent[LS_ENTRY_OVERHEAD + LS_FILAMENT_RECORD_BYTES];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
+        return err(&w, 500, "LS-14", "commit failed");
+      LsVendorRec v;
+      const int vs = lsStoreFindVendorById(ctx.store, f.vendor_id);
+      if (vs >= 0) (void)lsStoreGetVendor(ctx.store, vs, v);
+      jwFilament(&w, f, vs >= 0 ? &v : nullptr);
+      return 201;
+    }
+    return err(&w, 405, "", "method");
+  }
+  if (!strncmp(path, "/api/v1/filament/", 17)) {
+    const uint32_t id = (uint32_t)atol(path + 17);
+    const int slot = lsStoreFindFilamentById(ctx.store, id);
+    if (slot < 0) return err(&w, 404, "", "filament not found");
+    LsFilamentRec f;
+    LsVendorRec v;
+    (void)lsStoreGetFilament(ctx.store, slot, f);
+    const int vs = lsStoreFindVendorById(ctx.store, f.vendor_id);
+    if (vs >= 0) (void)lsStoreGetVendor(ctx.store, vs, v);
+    if (get) { jwFilament(&w, f, vs >= 0 ? &v : nullptr); return 200; }
+    if (patch) {
+      // spool_weight (tare on the filament)
+      LsFilamentRec before = f, after = f;
+      bool p = false;
+      const float sw = bodyNum(body, body_len, "spool_weight", &p);
+      if (p) { after.valid |= LS_FILV_SPOOL_WEIGHT; after.spool_weight = sw; }
+      if (!ctx.commit) return err(&w, 501, "", "read only");
+      uint8_t pay[80];
+      size_t plen = 0;
+      if (!lsPatchEncodeFilament(before, after, pay, sizeof(pay), &plen)) return err(&w, 500, "LS-14", "patch");
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_FIELDS;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = pay;
+      ev.payload_len = (uint16_t)plen;
+      uint8_t ent[LS_ENTRY_OVERHEAD + 80];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      jwFilament(&w, after, vs >= 0 ? &v : nullptr);
+      return 200;
+    }
+    return err(&w, 405, "", "method");
+  }
+
+  // --- spool list / search / create ---
+  if (!strcmp(path, "/api/v1/spool")) {
+    if (get) {
+      // qAllowArchived() calls qsGet() too, so read it first: qsGet() returns
+      // a pointer into one shared buffer and a second call overwrites it.
+      const bool arch = qAllowArchived(query);
+      const char* tag = qsGet(query, "tag");
+      jwCh(&w, '[');
+      bool first = true;
+      for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+        LsSpoolRec s;
+        if (lsStoreGetSpool(ctx.store, (int)i, s) != LS_OK) continue;
+        if (!arch && s.archived) continue;
+        if (tag) {
+          bool match = false;
+          for (uint8_t t = 0; t < s.tag_count && t < LS_MAX_TAGS_PER_SPOOL; t++) {
+            uint8_t a[LS_UID_PACK_BYTES], b[LS_UID_PACK_BYTES];
+            const uint8_t la = lsUidPack(s.tags[t].uid, a);
+            const uint8_t lb = lsUidPack(tag, b);
+            if (la && la == lb && memcmp(a, b, la) == 0) { match = true; break; }
+          }
+          if (!match) continue;
+        }
+        LsFilamentRec f;
+        LsVendorRec v;
+        lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+        if (!first) jwCh(&w, ',');
+        first = false;
+        jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      }
+      jwCh(&w, ']');
+      return 200;
+    }
+    if (post) {
+      bool p = false;
+      const uint32_t filament_id = (uint32_t)bodyNum(body, body_len, "filament_id", &p);
+      if (!p || filament_id == 0) return err(&w, 422, "", "filament_id missing");
+      LsSpoolRec s = {};
+      s.filament_id = filament_id;
+      s.valid |= LS_SPV_FILAMENT;
+      const float iw = bodyNum(body, body_len, "initial_weight", &p);
+      if (p) { s.valid |= LS_SPV_INITIAL; s.initial_weight = iw; }
+      const float sw = bodyNum(body, body_len, "spool_weight", &p);
+      if (p && sw > 0) { s.valid |= LS_SPV_SPOOL_WEIGHT; s.spool_weight = sw; }
+      const float rw = bodyNum(body, body_len, "remaining_weight", &p);
+      if (p) { s.valid |= LS_SPV_REMAINING; s.remaining_weight = rw; }
+      char loc[LS_SPOOL_LOCATION_MAX];
+      if (bodyStr(body, body_len, "location", loc, sizeof(loc))) snprintf(s.location, sizeof(s.location), "%s", loc);
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      s.id = lsStoreNextSpoolNumber(ctx.store);
+      s.rev_seq = seq;
+      lsKeyMake((uint64_t)seq * 7919u + 43u, s.ss_key);
+      uint8_t rec[LS_SPOOL_RECORD_BYTES];
+      if (lsSpoolEncode(s, rec, sizeof(rec)) != LS_OK) return err(&w, 500, "LS-14", "encode");
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_NEW_SPOOL;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = rec;
+      ev.payload_len = sizeof(rec);
+      uint8_t ent[LS_ENTRY_OVERHEAD + LS_SPOOL_RECORD_BYTES];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
+        return err(&w, 500, "LS-14", "commit failed");
+      LsFilamentRec f;
+      LsVendorRec v;
+      lookupFilamentVendor(ctx.store, filament_id, &f, &v);
+      jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      return 201;
+    }
+    return err(&w, 405, "", "method");
+  }
+
+  // --- spool by id ---
+  if (!strncmp(path, "/api/v1/spool/", 14)) {
+    const char* rest = path + 14;
+    char seg[24];
+    size_t si = 0;
+    while (rest[si] && rest[si] != '/' && si + 1 < sizeof(seg)) { seg[si] = rest[si]; si++; }
+    seg[si] = '\0';
+    const uint32_t id = (uint32_t)atol(seg);
+    const char* tail = rest + si;
+    if (tail[0] == '/' && strcmp(tail + 1, "measure") == 0) {
+      if (!put) return err(&w, 405, "", "PUT only");
+      const int slot = spoolSlotFor(ctx.store, id);
+      if (slot < 0) return err(&w, 404, "", "spool not found");
+      bool p = false;
+      const float gross = bodyNum(body, body_len, "weight", &p);
+      if (!p) return err(&w, 422, "", "weight missing");
+      LsSpoolRec s;
+      (void)lsStoreGetSpool(ctx.store, slot, s);
+      float tare = 0.0f;
+      if (s.valid & LS_SPV_SPOOL_WEIGHT) tare = s.spool_weight;
+      else {
+        LsFilamentRec f;
+        const int fs = lsStoreFindFilamentById(ctx.store, s.filament_id);
+        if (fs >= 0 && lsStoreGetFilament(ctx.store, fs, f) == LS_OK) {
+          if (f.valid & LS_FILV_SPOOL_WEIGHT) tare = f.spool_weight;
+          else {
+            const int vs = lsStoreFindVendorById(ctx.store, f.vendor_id);
+            LsVendorRec v;
+            if (vs >= 0 && lsStoreGetVendor(ctx.store, vs, v) == LS_OK && (v.valid & LS_VENV_EMPTY_SPOOL_WEIGHT))
+              tare = v.empty_spool_weight;
+          }
+        }
+      }
+      LsSpoolRec before = s, after = s;
+      after.valid |= LS_SPV_REMAINING | LS_SPV_LAST_USED;
+      after.remaining_weight = gross - tare;
+      after.last_used = 0;
+      if (!ctx.commit) return err(&w, 501, "", "read only");
+      uint8_t pay[96];
+      size_t plen = 0;
+      if (!lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen)) return err(&w, 500, "LS-14", "patch");
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_FIELDS;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = pay;
+      ev.payload_len = (uint16_t)plen;
+      uint8_t ent[LS_ENTRY_OVERHEAD + 96];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      LsFilamentRec f;
+      LsVendorRec v;
+      lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+      jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      return 200;
+    }
+    if (tail[0] == '/' && strncmp(tail + 1, "tag", 3) == 0) {
+      if (strcmp(tail + 1, "tag") == 0) {
+        // POST link
+        if (!post) return err(&w, 405, "", "POST only");
+        const int slot = spoolSlotFor(ctx.store, id);
+        if (slot < 0) return err(&w, 404, "", "spool not found");
+        char uid[LS_TAG_UID_CHARS];
+        if (!bodyStr(body, body_len, "uid", uid, sizeof(uid))) return err(&w, 422, "", "uid missing");
+        // conflict: another active spool holds the tag
+        const int other = lsStoreFindSpoolByTag(ctx.store, uid);
+        if (other >= 0 && other != slot) {
+          LsSpoolRec o;
+          (void)lsStoreGetSpool(ctx.store, other, o);
+          jwCh(&w, '{');
+          jwStr(&w, "message"); jwCh(&w, ':');
+          char m[96];
+          snprintf(m, sizeof(m), "Tag is already linked to spool %u", (unsigned)o.id);
+          jwStr(&w, m);
+          jwCh(&w, ',');
+          jwStr(&w, "spool_id"); jwCh(&w, ':'); jwU(&w, o.id);
+          jwCh(&w, '}');
+          return 409;
+        }
+        LsSpoolRec before, after;
+        (void)lsStoreGetSpool(ctx.store, slot, before);
+        after = before;
+        if (after.tag_count >= LS_MAX_TAGS_PER_SPOOL) return err(&w, 422, "", "too many tags");
+        snprintf(after.tags[after.tag_count].uid, LS_TAG_UID_CHARS, "%s", uid);
+        after.tags[after.tag_count].format = LS_TAGFMT_NTAG;
+        after.tag_count++;
+        if (!ctx.commit) return err(&w, 501, "", "read only");
+        uint8_t pay[160];
+        size_t plen = 0;
+        if (!lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen)) return err(&w, 500, "LS-14", "patch");
+        const uint32_t seq = lsStoreNextSeq(ctx.store);
+        LsEntryView ev = {};
+        ev.type = LS_ENTRY_FIELDS;
+        ev.seq = seq;
+        snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+        ev.payload = pay;
+        ev.payload_len = (uint16_t)plen;
+        uint8_t ent[LS_ENTRY_OVERHEAD + 160];
+        const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+        if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+        LsFilamentRec f;
+        LsVendorRec v;
+        lookupFilamentVendor(ctx.store, after.filament_id, &f, &v);
+        jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr);
+        return 200;
+      }
+      if (tail[4] == '/' && del) {
+        // DELETE /spool/{id}/tag/{uid}
+        const int slot = spoolSlotFor(ctx.store, id);
+        if (slot < 0) return err(&w, 404, "", "spool not found");
+        const char* uid = tail + 5;
+        LsSpoolRec before, after;
+        (void)lsStoreGetSpool(ctx.store, slot, before);
+        after = before;
+        bool found = false;
+        for (uint8_t t = 0; t < after.tag_count && t < LS_MAX_TAGS_PER_SPOOL; t++) {
+          uint8_t a[LS_UID_PACK_BYTES], b[LS_UID_PACK_BYTES];
+          const uint8_t la = lsUidPack(after.tags[t].uid, a);
+          const uint8_t lb = lsUidPack(uid, b);
+          if (la && la == lb && memcmp(a, b, la) == 0) {
+            found = true;
+            for (uint8_t k = t; k + 1 < after.tag_count; k++) after.tags[k] = after.tags[k + 1];
+            after.tag_count--;
+            break;
+          }
+        }
+        if (!found) return err(&w, 404, "", "tag not linked");
+        if (!ctx.commit) return err(&w, 501, "", "read only");
+        uint8_t pay[160];
+        size_t plen = 0;
+        if (!lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen)) return err(&w, 500, "LS-14", "patch");
+        const uint32_t seq = lsStoreNextSeq(ctx.store);
+        LsEntryView ev = {};
+        ev.type = LS_ENTRY_FIELDS;
+        ev.seq = seq;
+        snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+        ev.payload = pay;
+        ev.payload_len = (uint16_t)plen;
+        uint8_t ent[LS_ENTRY_OVERHEAD + 160];
+        const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+        if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+        jwRaw(&w, "{}");
+        return 200;
+      }
+      return err(&w, 405, "", "method");
+    }
+    if (tail[0] == '/' && strcmp(tail + 1, "use") == 0) {
+      return err(&w, 501, "", "not built");
+    }
+    // GET/PATCH /spool/{id}
+    const int slot = spoolSlotFor(ctx.store, id);
+    if (slot < 0) return err(&w, 404, "", "spool not found");
+    LsSpoolRec s;
+    (void)lsStoreGetSpool(ctx.store, slot, s);
+    LsFilamentRec f;
+    LsVendorRec v;
+    lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+    if (get) { jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr); return 200; }
+    if (patch) {
+      // Conflict protection: a PATCH carrying a stale rev_seq answers 409 LS-19.
+      uint32_t rev = 0;
+      if (bodyRevSeq(body, body_len, &rev) && rev < s.rev_seq) return err(&w, 409, "LS-19", "spool changed");
+      LsSpoolRec before = s, after = s;
+      bool p = false;
+      const float rw = bodyNum(body, body_len, "remaining_weight", &p);
+      if (p) { after.valid |= LS_SPV_REMAINING; after.remaining_weight = rw; }
+      const float iw = bodyNum(body, body_len, "initial_weight", &p);
+      if (p) { after.valid |= LS_SPV_INITIAL; after.initial_weight = iw; }
+      const float sw = bodyNum(body, body_len, "spool_weight", &p);
+      if (p) { after.valid |= LS_SPV_SPOOL_WEIGHT; after.spool_weight = sw; }
+      bool arch = false;
+      if (bodyBool(body, body_len, "archived", &arch)) after.archived = arch ? 1 : 0;
+      char loc[LS_SPOOL_LOCATION_MAX];
+      if (bodyStr(body, body_len, "location", loc, sizeof(loc))) snprintf(after.location, sizeof(after.location), "%s", loc);
+      else if (strstr((const char*)body, "\"location\":null")) after.location[0] = '\0';
+      char lot[LS_SPOOL_LOT_MAX];
+      if (bodyStr(body, body_len, "lot_nr", lot, sizeof(lot))) snprintf(after.lot_nr, sizeof(after.lot_nr), "%s", lot);
+      // comment not in the record (own file, P2 storage), not handled here.
+      if (!ctx.commit) return err(&w, 501, "", "read only");
+      uint8_t pay[256];
+      size_t plen = 0;
+      if (!lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen)) return err(&w, 500, "LS-14", "patch");
+      const uint32_t seq = lsStoreNextSeq(ctx.store);
+      LsEntryView ev = {};
+      ev.type = LS_ENTRY_FIELDS;
+      ev.seq = seq;
+      snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
+      ev.payload = pay;
+      ev.payload_len = (uint16_t)plen;
+      uint8_t ent[LS_ENTRY_OVERHEAD + 256];
+      const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      return 200;
+    }
+    return err(&w, 405, "", "method");
+  }
+
+  // --- external filament database: no catalog until PR 4 ---
+  if (!strncmp(path, "/api/v1/external/", 17)) {
+    return err(&w, 404, "", "no catalog");
+  }
+
+  return err(&w, 404, "", "unknown route");
+}

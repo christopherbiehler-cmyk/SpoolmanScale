@@ -24,12 +24,15 @@ static const BackendProfile PROFILES[BP_COUNT] = {
   { BP_SPOOLMAN, "spoolman", "Spoolman", "SPM",   "",         SM_AUTH_NONE, "",                 0,                    false },
   { BP_OTHER,    "other",    nullptr,    nullptr, "",         SM_AUTH_KEY,  "",                 STR_ONLINE_OTHER_SUB, false },
   { BP_SPOOLY,   "spooly",   "Spooly",   "SPY",   SPOOLY_URL, SM_AUTH_KEY,  SPOOLY_ACCOUNT_URL, 0,                    true },
+  // The local inventory (P3): a pseudo address, no key, served on the scale.
+  { BP_LOCAL,    "local",    "Auf der Waage", "LS", BP_LOCAL_URL, SM_AUTH_NONE, "", 0,            false },
 };
 
 static const BackendProfileKeys KEYS[BP_COUNT] = {
   { "spoolman_ip", "sm_auth",  "sm_user",  "sm_secret",  "sm_bind"  },
   { "bp1_ip",      "bp1_auth", "bp1_user", "bp1_secret", "bp1_bind" },
   { "",            "bp2_auth", "bp2_user", "bp2_secret", "bp2_bind" },
+  { "",            "",         "",         "",           ""         },
 };
 
 const uint8_t BACKEND_ONLINE_ORDER[] = { BP_SPOOLY, BP_OTHER };
@@ -71,7 +74,7 @@ const BackendProfileKeys& backendProfileKeys(uint8_t id) {
 }
 
 uint8_t backendProfileId()       { return s_profile; }
-bool    backendProfileIsOnline() { return s_profile != BP_SPOOLMAN; }
+bool    backendProfileIsOnline() { return s_profile == BP_OTHER || s_profile == BP_SPOOLY; }
 
 bool backendProfileIsPartner(uint8_t id) {
   const BackendProfile &p = backendProfile(id);

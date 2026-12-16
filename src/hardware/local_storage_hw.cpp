@@ -16,6 +16,7 @@
 #include "hardware/sd_logger.h"
 #include "services/backend_job.h"
 #include "services/data_layout.h"
+#include "services/local_spoolman.h"
 #include "services/local_store_internal.h"
 #include "web/web_access.h"
 
@@ -239,6 +240,51 @@ bool localStorageTestRequestState() {
   if (!s_inited || !s_dev) return false;
   if (s_pending == 0) s_pending = 2;
   return true;
+}
+
+static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
+  (void)ctx;
+  if (!s_dev) return false;
+  LsStatus st = lsStorageJournalAppend(s_dev, entry, len);
+  if (st == LS_OK) st = lsStoreApplyEntry(s_dev->store, entry, len);
+  return st == LS_OK;
+}
+
+bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status) {
+  if (!s_inited || !s_dev || !s_lock || !status) return false;
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr };
+  const int code = lsSpoolmanHandle(ctx, req, out, out_size);
+  xSemaphoreGive(s_lock);
+  *status = code;
+  return true;
+}
+
+int32_t localStorageActiveSpoolCount() {
+  if (!s_inited || !s_dev || !s_lock) return -1;
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  int32_t count = 0;
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+    if (lsRecordEmpty(s_dev->store->spools[i])) continue;
+    LsSpoolRec s;
+    if (lsStoreGetSpool(s_dev->store, (int)i, s) == LS_OK && !s.archived) count++;
+  }
+  xSemaphoreGive(s_lock);
+  return count;
+}
+
+int32_t localStorageWitnessSpoolId() {
+  if (!s_inited || !s_dev || !s_lock) return 0;
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  int32_t max_id = 0;
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+    if (lsRecordEmpty(s_dev->store->spools[i])) continue;
+    LsSpoolRec s;
+    if (lsStoreGetSpool(s_dev->store, (int)i, s) == LS_OK && !s.archived && (int32_t)s.id > max_id)
+      max_id = (int32_t)s.id;
+  }
+  xSemaphoreGive(s_lock);
+  return max_id;
 }
 
 size_t localStorageTestJson(char* out, size_t n) {

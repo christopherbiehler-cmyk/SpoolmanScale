@@ -1,0 +1,45 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "services/local_store.h"
+
+// ============================================================
+//  LOCAL SPOOLMAN: THE SPOOLMAN 0.27 SUBSET SERVED FROM THE LOCAL STORE
+//
+//  Pure logic without Arduino, so the host tests compile it and the CI
+//  interface test runs check_inventory.py against it. One function answers
+//  one request (method, path, query, body) with a status code and a JSON
+//  body. The device glue (P3) implements the "weiche": it forwards Spoolman
+//  requests addressed to the BP_LOCAL pseudo address to this function.
+//
+//  Writes go through ctx.commit: the caller appends the encoded journal
+//  entry under its lock and applies it to the store, then the response is
+//  built from the updated store. Reads never touch the card or the journal.
+// ============================================================
+
+struct LsSpoolmanCtx {
+  LsStore* store;
+  LsArchiveIndex* archive;
+  bool (*commit)(void* ctx, const uint8_t* entry, size_t len);
+  void* commit_ctx;
+};
+
+struct LsSpoolmanReq {
+  const char* method;
+  const char* path;
+  const char* query;  // null when there is none
+  const uint8_t* body;
+  size_t body_len;
+};
+
+// Handles one request. Writes the response body into out (NUL terminated,
+// never more than out_size - 1 bytes) and returns the HTTP status code.
+// A body that would be discarded by patchJson/postJson/putJson is still
+// returned here; the side channel "last error" is filled with the LS code
+// when one of those writes answered 4xx/5xx.
+int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* out, size_t out_size);
+
+// Last LS error code of a failed write, for the display side channel (N-24).
+void lsSpoolmanLastError(const LsSpoolmanCtx& ctx, char code[6]);
