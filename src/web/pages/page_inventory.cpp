@@ -13,6 +13,7 @@
 #include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "services/backend_profiles.h"
+#include "services/local_export.h"
 #include "services/local_spoolman_json.h"
 #include "services/prefs_store.h"
 #include "services/spool_link_rules.h"
@@ -74,70 +75,10 @@ static void streamSpools(WebServer& srv, const LsStore* st) {
   srv.sendContent("");
 }
 
-static void streamExport(WebServer& srv, const LsStore* st) {
-  char head[200];
-  const time_t now = time(nullptr);
-  snprintf(head, sizeof(head),
-           "{\"format_version\":%u,\"exported_at\":%u,\"inventory_id\":\"%s\","
-           "\"vendors\":[",
-           (unsigned)LS_FORMAT_VERSION,
-           (unsigned)(now > 1000000000 ? now : 0), st->inventory_id);
-  srv.sendContent(head);
-  char* buf = pageBuf();
-  bool first = true;
-  for (uint32_t i = 0; buf && i < LS_MAX_VENDORS; i++) {
-    LsVendorRec r;
-    if (lsStoreGetVendor(st, (int)i, r) != LS_OK) continue;
-    Jw w; jwInit(&w, buf, INV_PAGE_BUF); jwVendor(&w, r);
-    if (!w.ok) continue;
-    if (!first) srv.sendContent(",");
-    first = false;
-    srv.sendContent(buf, w.pos);
-  }
-  srv.sendContent("],\"filaments\":[");
-  first = true;
-  for (uint32_t i = 0; buf && i < LS_MAX_FILAMENTS; i++) {
-    LsFilamentRec f;
-    if (lsStoreGetFilament(st, (int)i, f) != LS_OK) continue;
-    LsVendorRec v = {};
-    const int vs = lsStoreFindVendorById(st, f.vendor_id);
-    if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
-    Jw w; jwInit(&w, buf, INV_PAGE_BUF); jwFilament(&w, f, vs >= 0 ? &v : nullptr);
-    if (!w.ok) continue;
-    if (!first) srv.sendContent(",");
-    first = false;
-    srv.sendContent(buf, w.pos);
-  }
-  srv.sendContent("],\"spools\":[");
-  first = true;
-  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
-    LsSpoolRec s;
-    if (lsStoreGetSpool(st, (int)i, s) != LS_OK) continue;
-    sendSpoolObj(srv, st, s, &first);
-  }
-  srv.sendContent("],\"field_definitions\":[");
-  first = true;
-  for (uint32_t i = 0; buf && i < LS_MAX_FIELD_DEFS; i++) {
-    LsFieldDef fd;
-    if (lsStoreGetFieldDef(st, (int)i, fd) != LS_OK) continue;
-    Jw w; jwInit(&w, buf, INV_PAGE_BUF);
-    jwCh(&w, '{');
-    jwStr(&w, "id"); jwCh(&w, ':'); jwU(&w, fd.id); jwCh(&w, ',');
-    jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, fd.key); jwCh(&w, ',');
-    jwStr(&w, "name"); jwCh(&w, ':'); jwStr(&w, fd.name); jwCh(&w, ',');
-    jwStr(&w, "field_type"); jwCh(&w, ':');
-    jwStr(&w, fd.field_type == LS_FT_INT ? "int" : fd.field_type == LS_FT_FLOAT ? "float" :
-                fd.field_type == LS_FT_BOOL ? "bool" : "text");
-    jwCh(&w, ',');
-    jwStr(&w, "default_value"); jwCh(&w, ':'); jwStr(&w, fd.default_value);
-    jwCh(&w, '}');
-    if (!w.ok) continue;
-    if (!first) srv.sendContent(",");
-    first = false;
-    srv.sendContent(buf, w.pos);
-  }
-  srv.sendContent("],\"archive\":[],\"history\":[]}");
-  srv.sendContent("");
+static bool webExportSink(void* ctx, const char* data, size_t len) {
+  WebServer* srv = (WebServer*)ctx;
+  srv->sendContent(data, len);
+  return true;
 }
 
 static String body() {
@@ -273,6 +214,7 @@ static String body() {
          "let st='seq '+IST.seq+' | '+IM.sbuf.replace('%u',IST.sa||0).replace('%u',IST.sb||0).replace('%u',IST.buf||0);"
          "if(IST.catalog_age>=0)st+=' | catalog '+IST.catalog_age+' d';"
          "if(!IST.card)st+=' | no SD';"
+         "if(IST.exslot)st+=' | export #'+IST.exslot+(IST.extime?' '+new Date(IST.extime*1000).toLocaleDateString():'');"
          "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
          "$('iv-st').textContent=st;"
          "if(IV.length)ivDraw();});}"
@@ -412,12 +354,17 @@ static void routes(WebServer& srv) {
     localInventoryLock();
     const LsStore* st = localInventoryStore();
     if (!st) { localInventoryUnlock(); srv.send(503, "application/json", "{\"error\":\"not ready\"}"); return; }
+    char* buf = pageBuf();
+    const time_t now = time(nullptr);
+    const uint32_t stamp = now > 1000000000 ? (uint32_t)now : 0;
     srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
     srv.send(200, "application/json", "");
-    streamExport(srv, st);
+    LsExportOut eo = { stamp, buf, INV_PAGE_BUF, webExportSink, &srv };
+    const bool ok = buf && lsExportWrite(st, eo);
+    if (!ok) srv.sendContent("{}");
+    srv.sendContent("");
     localInventoryUnlock();
-    const time_t now = time(nullptr);
-    if (now > 1000000000) prefsPutUInt("ls_backup", (uint32_t)now);
+    if (stamp) prefsPutUInt("ls_backup", stamp);
     logSD("Web: inventory backup downloaded");
   });
 
@@ -600,6 +547,8 @@ static void routes(WebServer& srv) {
     out += F(",\"base\":\""); out += jsonEsc(base);
     out += F("\",\"sa\":"); out += String((unsigned)(si.slot_valid[0] ? si.slot_seq[0] : 0));
     out += F(",\"sb\":"); out += String((unsigned)(si.slot_valid[1] ? si.slot_seq[1] : 0));
+    out += F(",\"exslot\":"); out += String((unsigned)prefsGetUChar("ls_export_slot", 0));
+    out += F(",\"extime\":"); out += String((unsigned)prefsGetUInt("ls_export_time", 0));
     out += F(",\"buf\":"); out += String((unsigned)si.buffer_pct);
     out += F(",\"errs\":[");
     for (uint8_t k = 0; k < si.error_count; k++) {

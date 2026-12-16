@@ -94,6 +94,8 @@ struct LocalStatusInfo {
 };
 LocalStatusInfo localInventoryStatus();
 bool localInventorySetAck(uint32_t seq, const char* name);
+// Before an OTA update: write a fresh export slot and a fresh stand.
+void localInventoryPrepareOta();
 
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.

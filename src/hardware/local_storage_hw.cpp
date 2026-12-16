@@ -19,6 +19,7 @@
 #include "services/backend_job.h"
 #include "services/data_layout.h"
 #include "services/local_spoolman.h"
+#include "services/local_export.h"
 #include "services/local_store_internal.h"
 #include "services/prefs_store.h"
 #include "web/web_access.h"
@@ -372,6 +373,107 @@ bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
   return ok;
 }
 
+// ---- daily export slots (P5): export/slot_1 .. slot_7.json ----
+static uint8_t* s_exp_buf = nullptr;
+static uint32_t s_export_tried_ms = 0;
+
+struct ExpFileSink {
+  File* f;
+  uint32_t written;
+  bool ok;
+};
+
+static bool expFileSink(void* ctx, const char* data, size_t len) {
+  ExpFileSink* s = (ExpFileSink*)ctx;
+  if (!s->ok || !s->f) return false;
+  if (s->written + len > (uint32_t)LS_EXPORT_SLOT_BYTES) { s->ok = false; return false; }
+  if (s->f->write((const uint8_t*)data, len) != len) { s->ok = false; return false; }
+  s->written += (uint32_t)len;
+  return true;
+}
+
+// Writes the export into a slot file (fixed size, rest spaces) and notes it.
+// Runs on the loop task; the caller holds no lock.
+static bool exportSlotNow() {
+  if (!s_inited || !s_dev || !s_lock) return false;
+  if (!s_exp_buf) s_exp_buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
+  if (!s_exp_buf) return false;
+  const uint8_t last = prefsGetUChar("ls_export_slot", 0);
+  const uint32_t slot = (last >= 1 && last < LS_EXPORT_SLOTS) ? last + 1u : 1u;
+  char path[64];
+  lsPathExportSlot(slot, path, sizeof(path));
+  File f = SD.open(path, "r+");
+  if (!f) { logSDf("Export: slot %u could not be opened", (unsigned)slot); return false; }
+  ExpFileSink sink = { &f, 0, true };
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  const LsStore* st = s_dev->store;
+  const uint32_t seq = st ? st->seq : 0;
+  const time_t nowt = time(nullptr);
+  const uint32_t stamp = nowt > 1000000000 ? (uint32_t)nowt : 0;
+  LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink };
+  const bool ok = st && lsExportWrite(st, eo);
+  xSemaphoreGive(s_lock);
+  // Pad the rest with spaces: valid JSON whitespace.
+  memset(s_exp_buf, ' ', 4096);
+  while (sink.ok && sink.written < (uint32_t)LS_EXPORT_SLOT_BYTES) {
+    uint32_t n = (uint32_t)LS_EXPORT_SLOT_BYTES - sink.written;
+    if (n > 4096) n = 4096;
+    if (f.write(s_exp_buf, n) != n) { sink.ok = false; break; }
+    sink.written += n;
+  }
+  f.close();
+  if (!ok || !sink.ok) { logSDf("Export: slot %u failed after %u bytes", (unsigned)slot, (unsigned)sink.written); return false; }
+  prefsPutUChar("ls_export_slot", (uint8_t)slot);
+  prefsPutUInt("ls_export_seq", seq);
+  if (stamp) prefsPutUInt("ls_export_time", stamp);
+  logSDf("Export: slot %u, %u bytes, seq %u", (unsigned)slot, (unsigned)sink.written, (unsigned)seq);
+  return true;
+}
+
+static void maybeDailyExport(bool calm) {
+  if (!calm || !s_inited || !s_dev || !s_lock) return;
+  if ((uint32_t)(millis() - s_export_tried_ms) < 60000u && s_export_tried_ms != 0) return;
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  const uint32_t seq = s_dev->store ? s_dev->store->seq : 0;
+  const bool busy = s_dev->loading || s_dev->wr_phase != LS_WR_IDLE || s_dev->import_store != nullptr;
+  xSemaphoreGive(s_lock);
+  if (busy) return;
+  const uint32_t last_seq = prefsGetUInt("ls_export_seq", 0);
+  if (seq <= last_seq) return;
+  const uint8_t last_slot = prefsGetUChar("ls_export_slot", 0);
+  bool due = last_slot == 0;
+  if (!due) {
+    const time_t nowt = time(nullptr);
+    const uint32_t last_time = prefsGetUInt("ls_export_time", 0);
+    if (nowt > 1000000000 && last_time > 0)
+      due = ((uint32_t)nowt - last_time) >= 86400u;
+    else
+      due = millis() >= 86400000u;   // 24 h runtime without NTP
+  }
+  if (!due) return;
+  s_export_tried_ms = millis() ? millis() : 1;
+  if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
+}
+
+void localInventoryPrepareOta() {
+  if (!s_inited || !s_dev || !s_lock) return;
+  (void)exportSlotNow();
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  if (s_dev) s_dev->force_write = 1;
+  xSemaphoreGive(s_lock);
+  const uint32_t start = millis();
+  for (int i = 0; i < 4000 && s_inited && s_dev && millis() - start < 15000; i++) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool done = !s_dev->loading && s_dev->wr_phase == LS_WR_IDLE &&
+                      s_dev->store && s_dev->store->seq <= s_dev->last_stand_seq;
+    if (!done) lsStorageStep(s_dev, true, (uint32_t)millis());
+    xSemaphoreGive(s_lock);
+    if (done) break;
+    delay(1);
+  }
+  logSD("Local inventory: fresh stand and export slot before OTA");
+}
+
 static LocalStorageState mapBootStatus(LsStatus st) {
   if (st == LS_OK) return LS_ACT_DONE;
   if (st == LS_ERR_NO_CARD) return LS_ACT_NO_CARD;
@@ -510,6 +612,7 @@ void localStorageTick() {
   const bool done = s_dev->wr_phase == LS_WR_IDLE && !s_dev->loading;
   xSemaphoreGive(s_lock);
   if (done && s_test_calm) s_test_calm = false;
+  if (done) maybeDailyExport(calm);
 }
 
 bool localStorageSleepReady() {

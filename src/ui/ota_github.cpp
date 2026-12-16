@@ -10,6 +10,7 @@
 
 #include "app_config.h"
 #include "hardware/sd_logger.h"
+#include "hardware/local_storage_hw.h"
 #include "hardware/sound.h"
 #include "lang.h"
 #include "services/asset_digest.h"
@@ -329,6 +330,7 @@ void doGithubOtaFlash(const char* version) {
   }
 
   otaGithubOverlayShow();
+  localInventoryPrepareOta();
 
   ghShowStatus(GH_LOOK_BUSY, T(STR_GH_OTA_FLASHING));
   if (btn_gh_update) lv_obj_add_flag(btn_gh_update, LV_OBJ_FLAG_HIDDEN);

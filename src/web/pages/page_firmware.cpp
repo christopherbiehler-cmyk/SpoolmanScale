@@ -10,6 +10,7 @@
 #include "app/app_state.h"
 #include "app_config.h"
 #include "hardware/sd_logger.h"
+#include "hardware/local_storage_hw.h"
 #include "hardware/sound.h"
 #include "services/github_release.h"
 #include "services/partition_layout.h"
@@ -784,6 +785,7 @@ static void routesTail(WebServer &srv) {
         }
         Serial.printf("OTA start: %s\n", upload.filename.c_str());
         ota_upload_active = true;
+        localInventoryPrepareOta();
         if (Update.isRunning()) Update.abort();  // clean up any previous failed upload
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           logSDf("OTA: begin() failed, error %u", (unsigned)Update.getError());
