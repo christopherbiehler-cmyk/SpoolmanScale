@@ -199,7 +199,9 @@ void jwFilament(Jw* w, const LsFilamentRec& f, const LsVendorRec* v) {
   jwStr(w, "settings_bed_temp"); jwCh(w, ':');
   if (f.valid & LS_FILV_BED_TEMP) jwI(w, f.bed_temp); else jwRaw(w, "null");
   jwCh(w, ',');
-  jwStr(w, "color_hex"); jwCh(w, ':'); jwStr(w, f.color_hex); jwCh(w, ',');
+  jwStr(w, "color_hex"); jwCh(w, ':');
+  if (f.color_hex[0]) jwStr(w, f.color_hex); else jwRaw(w, "null");
+  jwCh(w, ',');
   jwStr(w, "multi_color_hexes"); jwCh(w, ':'); jwStr(w, f.multi_color_hexes); jwCh(w, ',');
   jwStr(w, "multi_color_direction"); jwCh(w, ':'); jwStr(w, f.multi_color_direction); jwCh(w, ',');
   jwStr(w, "external_id"); jwCh(w, ':'); jwStr(w, f.external_id); jwCh(w, ',');
