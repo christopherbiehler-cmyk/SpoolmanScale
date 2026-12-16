@@ -36,7 +36,8 @@ static bool commitApply(void* ctx, const uint8_t* entry, size_t len) {
   return lsStoreApplyEntry(s, entry, len) == LS_OK;
 }
 
-static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st };
+static LsCatalogIo g_cio = { nullptr, nullptr, 0 };
+static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio };
 
 static void seed(void) {
   lsStoreInit(&g_st, "7K3M9QPX", 0);
@@ -192,6 +193,7 @@ def main() -> int:
                         str(root / "src/services/local_store_state.cpp"),
                         str(root / "src/services/local_spoolman.cpp"),
                         str(root / "src/services/local_spoolman_json.cpp"),
+                        str(root / "src/services/local_catalog.cpp"),
                         str(root / "src/services/material_family.cpp"),
                         "-o", str(binary)], check=True)
         port = free_port()

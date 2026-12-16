@@ -52,7 +52,8 @@ int main() {
   strcpy(s.location, "Shelf A");
   assert(lsStoreAddSpool(&g_st, s) == LS_OK);
 
-  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st };
+  LsCatalogIo cio = { nullptr, nullptr, 0 };
+  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio };
   char out[2048];
 
   // health / info
@@ -154,6 +155,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/local_spoolman.cpp"),
                     str(root / "src/services/local_spoolman_json.cpp"),
+                    str(root / "src/services/local_catalog.cpp"),
                     str(root / "src/services/material_family.cpp"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
