@@ -15,6 +15,7 @@ extern const WebPage PAGE_BACKEND;
 extern const WebPage PAGE_CONFIG;
 extern const WebPage PAGE_TAGS;
 extern const WebPage PAGE_SPOOLS;
+extern const WebPage PAGE_INVENTORY;
 extern const WebPage PAGE_PRINTER;
 extern const WebPage PAGE_LABEL;
 extern const WebPage PAGE_THEME;
@@ -26,6 +27,7 @@ const WebPage* const WEB_PAGES[] = {
   &PAGE_DRYING,
   &PAGE_TAGS,
   &PAGE_SPOOLS,
+  &PAGE_INVENTORY,
   &PAGE_PRINTER,
   &PAGE_LABEL,
   &PAGE_CONFIG,

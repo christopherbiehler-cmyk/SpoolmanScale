@@ -5078,6 +5078,66 @@ const char* const STRINGS[][3] = {
   { "Katalog laden fehlgeschlagen.",
     "Loading the catalog failed.",
     "Échec du chargement." },  // STR_LOCAL_CAT_ERR
+  { "Bestand",
+    "Inventory",
+    "Stock" },  // STR_W_NAV_INVENTORY
+  { "Suchen",
+    "Search",
+    "Chercher" },  // STR_W_INV_SEARCH
+  { "Alle",
+    "All",
+    "Tous" },  // STR_W_INV_ALL
+  { "Aktiv",
+    "Active",
+    "Actifs" },  // STR_W_INV_ACTIVE
+  { "Archiv",
+    "Archive",
+    "Archives" },  // STR_W_INV_ARCHIVED
+  { "Archivieren",
+    "Archive",
+    "Archiver" },  // STR_W_INV_ARCHIVE
+  { "Zurückholen",
+    "Restore",
+    "Récupérer" },  // STR_W_INV_UNARCHIVE
+  { "Löschen",
+    "Delete",
+    "Supprimer" },  // STR_W_INV_DELETE
+  { "Bearbeiten",
+    "Edit",
+    "Modifier" },  // STR_W_INV_EDIT
+  { "Inzwischen geändert, bitte neu laden.",
+    "Changed meanwhile, please reload.",
+    "Modifié entre-temps, rechargez." },  // STR_W_INV_CONFLICT
+  { "%d von 400 Spulen aktiv.",
+    "%d of 400 spools active.",
+    "%d bobines actives sur 400." },  // STR_W_INV_NEAR_FULL
+  { "Letzte Sicherung: %s",
+    "Last backup: %s",
+    "Dernière sauvegarde : %s" },  // STR_W_INV_LAST_BACKUP
+  { "nie",
+    "never",
+    "jamais" },  // STR_W_INV_NEVER
+  { "Sicherung über 30 Tage alt.",
+    "Backup over 30 days old.",
+    "Sauvegarde de plus de 30 jours." },  // STR_W_INV_OLD
+  { "Herunterladen",
+    "Download",
+    "Télécharger" },  // STR_W_INV_DOWNLOAD
+  { "Zustand",
+    "State",
+    "État" },  // STR_W_INV_STATE
+  { "Spule #%d endgültig löschen?",
+    "Delete spool #%d permanently?",
+    "Supprimer la bobine #%d ?" },  // STR_W_INV_DELETE_ASK
+  { "Lagerort",
+    "Location",
+    "Lieu" },  // STR_W_INV_LOCATION
+  { "Rest",
+    "Remaining",
+    "Reste" },  // STR_W_INV_REMAINING
+  { "Charge",
+    "Lot",
+    "Lot" },  // STR_W_INV_LOT
 };
 
 StringID tagWriteResultString(uint8_t code) {

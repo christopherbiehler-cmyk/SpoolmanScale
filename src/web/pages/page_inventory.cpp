@@ -1,0 +1,367 @@
+#include "web/pages/page_inventory.h"
+
+#include <Arduino.h>
+#include <WebServer.h>
+#include <esp_heap_caps.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "app/app_state.h"
+#include "hardware/local_storage_hw.h"
+#include "hardware/sd_logger.h"
+#include "services/backend_profiles.h"
+#include "services/local_spoolman_json.h"
+#include "services/prefs_store.h"
+#include "web/web_access.h"
+#include "web/web_shell.h"
+// Last on purpose: T() is a macro, see page_backend.cpp.
+#include "lang.h"
+
+#define INV_PAGE_BUF 4096u
+
+static const char* label() { return T(STR_W_NAV_INVENTORY); }
+static bool applies() { return backendProfileIsLocal(); }
+
+static char* pageBuf() {
+  static char* buf = nullptr;
+  if (!buf) buf = (char*)heap_caps_malloc(INV_PAGE_BUF, MALLOC_CAP_SPIRAM);
+  return buf;
+}
+
+static char* respBuf() {
+  static char* buf = nullptr;
+  if (!buf) buf = (char*)heap_caps_malloc(8192, MALLOC_CAP_SPIRAM);
+  return buf;
+}
+
+static void sendSpoolObj(WebServer& srv, const LsStore* st, const LsSpoolRec& s, bool* first) {
+  char* buf = pageBuf();
+  if (!buf) return;
+  Jw w;
+  jwInit(&w, buf, INV_PAGE_BUF);
+  LsFilamentRec f = {};
+  LsVendorRec v = {};
+  const int fs = lsStoreFindFilamentById(st, s.filament_id);
+  if (fs >= 0) (void)lsStoreGetFilament(st, fs, f);
+  if (f.id) {
+    const int vs = lsStoreFindVendorById(st, f.vendor_id);
+    if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
+  }
+  jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+  if (!w.ok) return;
+  if (!*first) srv.sendContent(",");
+  *first = false;
+  srv.sendContent(buf, w.pos);
+}
+
+static void streamSpools(WebServer& srv, const LsStore* st) {
+  char head[160];
+  snprintf(head, sizeof(head),
+           "{\"format_version\":%u,\"inventory_id\":\"%s\",\"seq\":%u,\"spools\":[",
+           (unsigned)LS_FORMAT_VERSION, st->inventory_id, (unsigned)st->seq);
+  srv.sendContent(head);
+  bool first = true;
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+    LsSpoolRec s;
+    if (lsStoreGetSpool(st, (int)i, s) != LS_OK) continue;
+    sendSpoolObj(srv, st, s, &first);
+  }
+  srv.sendContent("]}");
+  srv.sendContent("");
+}
+
+static void streamExport(WebServer& srv, const LsStore* st) {
+  char head[200];
+  const time_t now = time(nullptr);
+  snprintf(head, sizeof(head),
+           "{\"format_version\":%u,\"exported_at\":%u,\"inventory_id\":\"%s\","
+           "\"vendors\":[",
+           (unsigned)LS_FORMAT_VERSION,
+           (unsigned)(now > 1000000000 ? now : 0), st->inventory_id);
+  srv.sendContent(head);
+  char* buf = pageBuf();
+  bool first = true;
+  for (uint32_t i = 0; buf && i < LS_MAX_VENDORS; i++) {
+    LsVendorRec r;
+    if (lsStoreGetVendor(st, (int)i, r) != LS_OK) continue;
+    Jw w; jwInit(&w, buf, INV_PAGE_BUF); jwVendor(&w, r);
+    if (!w.ok) continue;
+    if (!first) srv.sendContent(",");
+    first = false;
+    srv.sendContent(buf, w.pos);
+  }
+  srv.sendContent("],\"filaments\":[");
+  first = true;
+  for (uint32_t i = 0; buf && i < LS_MAX_FILAMENTS; i++) {
+    LsFilamentRec f;
+    if (lsStoreGetFilament(st, (int)i, f) != LS_OK) continue;
+    LsVendorRec v = {};
+    const int vs = lsStoreFindVendorById(st, f.vendor_id);
+    if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
+    Jw w; jwInit(&w, buf, INV_PAGE_BUF); jwFilament(&w, f, vs >= 0 ? &v : nullptr);
+    if (!w.ok) continue;
+    if (!first) srv.sendContent(",");
+    first = false;
+    srv.sendContent(buf, w.pos);
+  }
+  srv.sendContent("],\"spools\":[");
+  first = true;
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+    LsSpoolRec s;
+    if (lsStoreGetSpool(st, (int)i, s) != LS_OK) continue;
+    sendSpoolObj(srv, st, s, &first);
+  }
+  srv.sendContent("],\"field_definitions\":[],\"archive\":[],\"history\":[]}");
+  srv.sendContent("");
+}
+
+static String body() {
+  String h;
+  h.reserve(4600);
+  h += F("<div class='grid'><div class='card wide'><h2>");
+  h += T(STR_W_NAV_INVENTORY);
+  h += F("</h2><p class='hint' id='iv-n'></p>"
+         "<div class='inrow'><input id='iv-q' type='text' spellcheck='false' placeholder='");
+  h += T(STR_W_INV_SEARCH);
+  h += F("'><select id='iv-f'><option value='active'>");
+  h += T(STR_W_INV_ACTIVE);
+  h += F("</option><option value='archived'>");
+  h += T(STR_W_INV_ARCHIVED);
+  h += F("</option><option value='all'>");
+  h += T(STR_W_INV_ALL);
+  h += F("</option></select><select id='iv-s'><option value='id_desc'># &darr;</option>"
+         "<option value='id_asc'># &uarr;</option>"
+         "<option value='name'>A-Z</option><option value='weight'>g</option></select>"
+         "<button class='quiet' id='iv-r' data-ic='rf'></button></div>"
+         "<span class='msg' id='iv-m'></span>"
+         "<p class='note' id='iv-b'></p>"
+         "<a class='go' id='iv-d' href='/api/inventory/export' download='inventory.json'></a>"
+         "<p class='note' id='iv-o'></p></div>"
+         "<div class='card wide'><div id='iv-l'><p class='hint'>");
+  h += T(STR_W_LOADING);
+  h += F("</p></div></div><div class='card wide'><h2>");
+  h += T(STR_W_INV_STATE);
+  h += F("</h2><p class='note' id='iv-st'></p></div></div><script>");
+  h += webShellJsStrings();
+  h += F("const IM={arch:");  h += jsStr(T(STR_W_INV_ARCHIVE));
+  h += F(",unarch:"); h += jsStr(T(STR_W_INV_UNARCHIVE));
+  h += F(",del:");    h += jsStr(T(STR_W_INV_DELETE));
+  h += F(",edit:");   h += jsStr(T(STR_W_INV_EDIT));
+  h += F(",save:");   h += jsStr(T(STR_W_SAVE));
+  h += F(",conf:");   h += jsStr(T(STR_W_INV_CONFLICT));
+  h += F(",near:");   h += jsStr(T(STR_W_INV_NEAR_FULL));
+  h += F(",last:");   h += jsStr(T(STR_W_INV_LAST_BACKUP));
+  h += F(",never:");  h += jsStr(T(STR_W_INV_NEVER));
+  h += F(",old:");    h += jsStr(T(STR_W_INV_OLD));
+  h += F(",dl:");     h += jsStr(T(STR_W_INV_DOWNLOAD));
+  h += F(",ask:");    h += jsStr(T(STR_W_INV_DELETE_ASK));
+  h += F(",loc:");    h += jsStr(T(STR_W_INV_LOCATION));
+  h += F(",rem:");    h += jsStr(T(STR_W_INV_REMAINING));
+  h += F(",lot:");    h += jsStr(T(STR_W_INV_LOT));
+  h += F(",err:");    h += jsStr(T(STR_W_LOAD_FAIL));
+  h += F("};"
+         "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
+         "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
+         "function ive(s){const d=document.createElement('div');d.textContent=String(s==null?'':s);"
+         "return d.innerHTML.replace(/\\\"/g,'&quot;');}"
+         "function ivName(s){const f=s.filament||{},v=f.vendor||{};"
+         "return [v.name,f.material,f.name].filter(Boolean).join(' ');}"
+         "function ivFiltered(){"
+         "const q=IQ.toLowerCase();"
+         "let a=IV.filter(s=>IF==='all'||(IF==='archived'?s.archived:!s.archived));"
+         "if(q)a=a.filter(s=>(('#'+s.id+' '+ivName(s)+' '+(s.location||'')).toLowerCase().indexOf(q)>=0));"
+         "if(IS==='id_asc')a.sort((x,y)=>x.id-y.id);"
+         "else if(IS==='name')a.sort((x,y)=>ivName(x).localeCompare(ivName(y)));"
+         "else if(IS==='weight')a.sort((x,y)=>(x.remaining_weight||0)-(y.remaining_weight||0));"
+         "else a.sort((x,y)=>y.id-x.id);"
+         "return a;}"
+         "function ivRow(s){"
+         "const cur=(s.id===IST.current);"
+         "const f=s.filament||{};"
+         "let h='<div class=\"listrow\"'+(cur?' style=\"outline:2px solid var(--acc)\"':'')+'><span class=\"nm\">';"
+         "h+='#'+s.id+' '+ive(ivName(s))+'</span><span class=\"sz\">';"
+         "h+=ive((s.remaining_weight==null?'-':Math.round(s.remaining_weight))+' g');"
+         "if(s.location)h+=' &middot; '+ive(s.location);"
+         "h+='</span></div><div class=\"inrow\" style=\"margin:4px 0 12px\">';"
+         "h+='<button class=\"quiet\" data-a=e data-i='+s.id+'>'+ive(IM.edit)+'</button>';"
+         "h+='<button class=\"quiet\" data-a=a data-i='+s.id+'>'+ive(s.archived?IM.unarch:IM.arch)+'</button>';"
+         "if(s.archived)h+='<button class=\"danger\" data-a=d data-i='+s.id+' data-ic=rm>'+ive(IM.del)+'</button>';"
+         "h+='</div>';return h;}"
+         "function ivDraw(){"
+         "const a=ivFiltered();"
+         "let h='';"
+         "for(const s of a)h+='<div data-row='+s.id+'>'+ivRow(s)+'</div>';"
+         "$('iv-l').innerHTML=h||('<p class=\"hint\">-</p>');"
+         "$('iv-n').textContent=IM.near.replace('%d',IST.active);"
+         "$('iv-n').className=(IST.active>=320)?'note':'hint';"
+         "bindRows();}"
+         "function ivPatch(id,b){"
+         "post('/api/inventory/spool?id='+id,JSON.stringify(b)).then(r=>{"
+         "if(r.ok){ivLoad();return;}"
+         "flash('iv-m',(r.json&&r.json.code==='LS-19')?IM.conf:IM.err,true,5000);"
+         "if(r.json&&r.json.code==='LS-19')ivLoad();});}"
+         "function ivDelete(id){post('/api/inventory/spool/delete?id='+id,'').then(r=>{"
+         "if(r.ok)ivLoad();else flash('iv-m',IM.err,true,5000);});}"
+         "function ivEdit(s){"
+         "const r=$('iv-l').querySelector('[data-row=\"'+s.id+'\"]');if(!r)return;"
+         "let h='<div class=\"inrow\" style=\"margin:4px 0 12px\">';"
+         "h+='<input type=\"number\" id=\"e-r-'+s.id+'\" value=\"'+(s.remaining_weight==null?'':Math.round(s.remaining_weight))+'\" placeholder=\"'+ive(IM.rem)+'\">';"
+         "h+='<input type=\"text\" id=\"e-l-'+s.id+'\" value=\"'+ive(s.location||'')+'\" placeholder=\"'+ive(IM.loc)+'\">';"
+         "h+='<input type=\"text\" id=\"e-t-'+s.id+'\" value=\"'+ive(s.lot_nr||'')+'\" placeholder=\"'+ive(IM.lot)+'\">';"
+         "h+='<button class=\"quiet\" data-a=sv data-i='+s.id+'>'+ive(IM.save)+'</button></div>';"
+         "r.innerHTML=ivRow(s)+h;"
+         "r.querySelector('[data-a=sv]').addEventListener('click',function(){"
+         "const body={rev_seq:s.rev_seq};"
+         "const rv=$('e-r-'+s.id).value;"
+         "if(rv!==''&&Math.round(+rv)!==Math.round(s.remaining_weight||0))body.remaining_weight=Math.round(+rv);"
+         "const lv=$('e-l-'+s.id).value;if(lv!==(s.location||''))body.location=lv||null;"
+         "const tv=$('e-t-'+s.id).value;if(tv!==(s.lot_nr||''))body.lot_nr=tv||null;"
+         "if(Object.keys(body).length>1)ivPatch(s.id,body);else ivDraw();});}"
+         "function bindRows(){"
+         "$('iv-l').querySelectorAll('[data-a]').forEach(b=>{"
+         "b.addEventListener('click',function(){"
+         "const id=+b.dataset.i,s=IMAP[id];if(!s)return;"
+         "if(b.dataset.a==='a')ivPatch(id,{rev_seq:s.rev_seq,archived:!s.archived});"
+         "else if(b.dataset.a==='d'){ask(IM.ask.replace('%d',id),IM.del,true,'rm')"
+         ".then(ok=>{if(ok)ivDelete(id);});}"
+         "else if(b.dataset.a==='e')ivEdit(s);});});}"
+         "function ivStamp(t){return t?new Date(t*1000).toLocaleDateString():IM.never;}"
+         "function ivStatus(){"
+         "getJson('/api/inventory/status').then(d=>{"
+         "if(!d)return;IST=d;"
+         "const ts=IST.last_backup;"
+         "$('iv-b').textContent=IM.last.replace('%s',ivStamp(ts));"
+         "const age=(ts&&IST.now)?Math.floor((IST.now-ts)/86400):-1;"
+         "$('iv-o').textContent=(age>=30)?IM.old:'';"
+         "$('iv-d').textContent=IM.dl;"
+         "$('iv-st').textContent='seq '+IST.seq+(IST.catalog_age>=0?', catalog '+IST.catalog_age+' d':'')+(IST.card?', SD':'');"
+         "if(IV.length)ivDraw();});}"
+         "function ivLoad(){"
+         "fetch('/api/inventory/list').then(r=>{if(!r.ok)throw new Error();return r.json();})"
+         ".catch(()=>null).then(d=>{"
+         "if(!d){$('iv-l').innerHTML='<p class=\"note\">'+ive(IM.err)+'</p>';return;}"
+         "IV=d.spools||[];IMAP={};IV.forEach(s=>{IMAP[s.id]=s;});"
+         "ivStatus();ivDraw();});}"
+         "if($('iv-q')){"
+         "$('iv-q').addEventListener('input',function(){IQ=this.value;ivDraw();});"
+         "$('iv-f').addEventListener('change',function(){IF=this.value;ivDraw();});"
+         "$('iv-s').addEventListener('change',function(){IS=this.value;ivDraw();});"
+         "$('iv-r').addEventListener('click',ivLoad);"
+         "ivLoad();"
+         "setInterval(()=>{if(!document.hidden)ivLoad();},5000);}");
+  h += F("</script>");
+  return h;
+}
+
+static void routes(WebServer& srv) {
+  srv.on("/api/inventory/list", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
+    localInventoryLock();
+    const LsStore* st = localInventoryStore();
+    if (!st) { localInventoryUnlock(); srv.send(503, "application/json", "{\"error\":\"not ready\"}"); return; }
+    srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    srv.send(200, "application/json", "");
+    streamSpools(srv, st);
+    localInventoryUnlock();
+  });
+
+  srv.on("/api/inventory/export", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
+    localInventoryLock();
+    const LsStore* st = localInventoryStore();
+    if (!st) { localInventoryUnlock(); srv.send(503, "application/json", "{\"error\":\"not ready\"}"); return; }
+    srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    srv.send(200, "application/json", "");
+    streamExport(srv, st);
+    localInventoryUnlock();
+    const time_t now = time(nullptr);
+    if (now > 1000000000) prefsPutUInt("ls_backup", (uint32_t)now);
+    logSD("Web: inventory backup downloaded");
+  });
+
+  srv.on("/api/inventory/spool", HTTP_POST, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_CONFIG, T(STR_W_NAV_INVENTORY))) return;
+    const long id = srv.arg("id").toInt();
+    char* out = respBuf();
+    if (id <= 0 || !out) { srv.send(400, "text/plain", T(STR_W_ERROR)); return; }
+    char path[40];
+    snprintf(path, sizeof(path), "/api/v1/spool/%ld", id);
+    const String b = srv.arg("plain");
+    LsSpoolmanReq req = { "PATCH", path, nullptr, (const uint8_t*)b.c_str(), b.length() };
+    int status = 500;
+    if (!localStorageHandle(req, out, 8192, &status)) status = 503;
+    srv.send(status, "application/json", out);
+  });
+
+  srv.on("/api/inventory/spool/delete", HTTP_POST, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_INVENTORY))) return;
+    const long id = srv.arg("id").toInt();
+    char* out = respBuf();
+    if (id <= 0 || !out) { srv.send(400, "text/plain", T(STR_W_ERROR)); return; }
+    char path[40];
+    snprintf(path, sizeof(path), "/api/v1/spool/%ld", id);
+    LsSpoolmanReq req = { "DELETE", path, nullptr, nullptr, 0 };
+    int status = 500;
+    if (!localStorageHandle(req, out, 8192, &status)) status = 503;
+    srv.send(status, "application/json", out);
+  });
+
+  srv.on("/api/inventory/changes", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
+    const uint32_t since = srv.hasArg("since")
+        ? (uint32_t)strtoul(srv.arg("since").c_str(), nullptr, 10) : 0;
+    localInventoryLock();
+    const LsStore* st = localInventoryStore();
+    if (!st) { localInventoryUnlock(); srv.send(503, "application/json", "{\"error\":\"not ready\"}"); return; }
+    const uint32_t seq = st->seq;
+    char id[LS_INV_ID_CHARS + 1];
+    snprintf(id, sizeof(id), "%s", st->inventory_id);
+    localInventoryUnlock();
+    char out[260];
+    snprintf(out, sizeof(out),
+             "{\"format_version\":1,\"inventory_id\":\"%s\",\"from_seq\":%u,\"to_seq\":%u,"
+             "\"more\":false,\"full_resync_required\":%s,\"changes\":[]}",
+             id, (unsigned)since, (unsigned)seq, since < seq ? "true" : "false");
+    srv.send(200, "application/json", out);
+  });
+
+  srv.on("/api/inventory/changes/ack", HTTP_POST, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_CONFIG, T(STR_W_NAV_INVENTORY))) return;
+    srv.send(200, "application/json", "{\"ok\":true}");
+  });
+
+  srv.on("/api/inventory/status", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
+    const LocalStatusInfo si = localInventoryStatus();
+    const LocalCatalogInfo ci = localCatalogInfo();
+    const int32_t active = localStorageActiveSpoolCount();
+    const time_t now = time(nullptr);
+    const uint32_t backup = prefsGetUInt("ls_backup", 0);
+    int cat_age = -1;
+    if (ci.present && ci.build_time && now > 1000000000 && (uint32_t)now >= ci.build_time)
+      cat_age = (int)(((uint32_t)now - ci.build_time) / 86400u);
+    char out[360];
+    snprintf(out, sizeof(out),
+             "{\"ready\":%s,\"active\":%d,\"seq\":%u,\"last_backup\":%u,\"now\":%u,"
+             "\"catalog_age\":%d,\"catalog_entries\":%u,\"card\":%s,\"dirty\":%s,"
+             "\"current\":%u}",
+             si.ready ? "true" : "false", (int)active, (unsigned)si.seq, (unsigned)backup,
+             (unsigned)(now > 1000000000 ? now : 0), cat_age, (unsigned)ci.entries,
+             si.card ? "true" : "false", si.dirty ? "true" : "false",
+             (unsigned)(sm_id > 0 ? sm_id : 0));
+    srv.send(200, "application/json", out);
+  });
+}
+
+extern const WebPage PAGE_INVENTORY;
+const WebPage PAGE_INVENTORY = {
+  "/inventory", label, GATE_OPEN, applies, body, routes
+};

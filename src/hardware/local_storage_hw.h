@@ -65,6 +65,24 @@ bool localCatalogUploadEnd(bool aborted);
 // worker; the loop performs the card read in localStorageTick().
 bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len);
 
+// Direct access for the web pages on the loop task (list, export, state box).
+// Lock before touching the store; unlock when done.
+void localInventoryLock();
+void localInventoryUnlock();
+LsStore* localInventoryStore();
+LsStorage* localInventoryDev();
+LsArchiveIndex* localInventoryArchive();
+struct LocalStatusInfo {
+  bool ready;
+  bool card;
+  bool loading;
+  bool dirty;
+  bool card_failed;
+  uint32_t seq;
+  uint32_t last_stand_seq;
+};
+LocalStatusInfo localInventoryStatus();
+
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status);

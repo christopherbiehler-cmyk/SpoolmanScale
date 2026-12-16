@@ -546,6 +546,30 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   return true;
 }
 
+void localInventoryLock() {
+  if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+}
+void localInventoryUnlock() {
+  if (s_lock) xSemaphoreGive(s_lock);
+}
+LsStore* localInventoryStore() { return (s_inited && s_dev) ? s_dev->store : nullptr; }
+LsStorage* localInventoryDev() { return s_inited ? s_dev : nullptr; }
+LsArchiveIndex* localInventoryArchive() { return (s_inited && s_dev) ? s_dev->archive : nullptr; }
+LocalStatusInfo localInventoryStatus() {
+  LocalStatusInfo info = {};
+  info.card = sd_available;
+  if (!s_inited || !s_dev || !s_lock) return info;
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  info.ready = true;
+  info.loading = s_dev->loading != 0;
+  info.dirty = s_dev->store && s_dev->store->seq > s_dev->last_stand_seq;
+  info.card_failed = s_dev->card_failed != 0;
+  info.seq = s_dev->store ? s_dev->store->seq : 0;
+  info.last_stand_seq = s_dev->last_stand_seq;
+  xSemaphoreGive(s_lock);
+  return info;
+}
+
 int32_t localStorageActiveSpoolCount() {
   if (!s_inited || !s_dev || !s_lock) return -1;
   xSemaphoreTake(s_lock, portMAX_DELAY);
