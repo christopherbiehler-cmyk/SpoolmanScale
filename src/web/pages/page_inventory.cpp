@@ -112,7 +112,28 @@ static void streamExport(WebServer& srv, const LsStore* st) {
     if (lsStoreGetSpool(st, (int)i, s) != LS_OK) continue;
     sendSpoolObj(srv, st, s, &first);
   }
-  srv.sendContent("],\"field_definitions\":[],\"archive\":[],\"history\":[]}");
+  srv.sendContent("],\"field_definitions\":[");
+  first = true;
+  for (uint32_t i = 0; buf && i < LS_MAX_FIELD_DEFS; i++) {
+    LsFieldDef fd;
+    if (lsStoreGetFieldDef(st, (int)i, fd) != LS_OK) continue;
+    Jw w; jwInit(&w, buf, INV_PAGE_BUF);
+    jwCh(&w, '{');
+    jwStr(&w, "id"); jwCh(&w, ':'); jwU(&w, fd.id); jwCh(&w, ',');
+    jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, fd.key); jwCh(&w, ',');
+    jwStr(&w, "name"); jwCh(&w, ':'); jwStr(&w, fd.name); jwCh(&w, ',');
+    jwStr(&w, "field_type"); jwCh(&w, ':');
+    jwStr(&w, fd.field_type == LS_FT_INT ? "int" : fd.field_type == LS_FT_FLOAT ? "float" :
+                fd.field_type == LS_FT_BOOL ? "bool" : "text");
+    jwCh(&w, ',');
+    jwStr(&w, "default_value"); jwCh(&w, ':'); jwStr(&w, fd.default_value);
+    jwCh(&w, '}');
+    if (!w.ok) continue;
+    if (!first) srv.sendContent(",");
+    first = false;
+    srv.sendContent(buf, w.pos);
+  }
+  srv.sendContent("],\"archive\":[],\"history\":[]}");
   srv.sendContent("");
 }
 
@@ -254,6 +275,102 @@ static String body() {
   return h;
 }
 
+// Picks the next change after cursor: a record with rev_seq > cursor or a
+// deletion mark with seq > cursor. Returns 0 when there is none.
+struct LsChange {
+  uint32_t seq;
+  uint8_t type;
+  bool del;
+  uint32_t id;
+  char key[LS_KEY_CHARS + 1];
+};
+
+static bool nextChange(const LsStore* st, uint32_t cursor, LsChange* out) {
+  bool found = false;
+  uint32_t best = 0;
+  uint8_t bestType = 0;
+  int bestSlot = -1;
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+    const uint32_t rev = lsRecordRevSeq(&st->spools[i][0]);
+    if (rev > cursor && (!found || rev < best)) { best = rev; found = true; bestType = LS_TYPE_SPOOL; bestSlot = (int)i; }
+  }
+  for (uint32_t i = 0; i < LS_MAX_FILAMENTS; i++) {
+    const uint32_t rev = lsRecordRevSeq(&st->filaments[i][0]);
+    if (rev > cursor && (!found || rev < best)) { best = rev; found = true; bestType = LS_TYPE_FILAMENT; bestSlot = (int)i; }
+  }
+  for (uint32_t i = 0; i < LS_MAX_VENDORS; i++) {
+    const uint32_t rev = lsRecordRevSeq(&st->vendors[i][0]);
+    if (rev > cursor && (!found || rev < best)) { best = rev; found = true; bestType = LS_TYPE_VENDOR; bestSlot = (int)i; }
+  }
+  bool bestDel = false;
+  for (uint16_t j = 0; j < st->marks_count; j++) {
+    const LsDeleteMark& m = st->marks[(st->marks_head + j) % LS_DELETE_MARKS];
+    if (m.seq > cursor && (!found || m.seq < best)) {
+      best = m.seq; found = true; bestType = m.type; bestDel = true; bestSlot = -1;
+    }
+  }
+  if (!found) return false;
+  out->seq = best;
+  out->type = bestType;
+  out->del = bestDel;
+  out->id = 0;
+  out->key[0] = '\0';
+  if (bestDel) {
+    for (uint16_t j = 0; j < st->marks_count; j++) {
+      const LsDeleteMark& m = st->marks[(st->marks_head + j) % LS_DELETE_MARKS];
+      if (m.seq == best && m.type == bestType) {
+        memcpy(out->key, m.ss_key, LS_KEY_CHARS);
+        out->key[LS_KEY_CHARS] = '\0';
+        break;
+      }
+    }
+  } else if (bestType == LS_TYPE_SPOOL) {
+    LsSpoolRec r; (void)lsStoreGetSpool(st, bestSlot, r);
+    out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);
+  } else if (bestType == LS_TYPE_FILAMENT) {
+    LsFilamentRec r; (void)lsStoreGetFilament(st, bestSlot, r);
+    out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);
+  } else {
+    LsVendorRec r; (void)lsStoreGetVendor(st, bestSlot, r);
+    out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);
+  }
+  return true;
+}
+
+static const char* typeName(uint8_t t) {
+  return t == LS_TYPE_SPOOL ? "spool" : t == LS_TYPE_FILAMENT ? "filament" : "vendor";
+}
+
+static void emitChangeData(Jw* w, const LsStore* st, const LsChange& c) {
+  if (c.del) { jwRaw(w, "null"); return; }
+  if (c.type == LS_TYPE_SPOOL) {
+    const int sl = lsStoreFindSpoolById(st, c.id);
+    LsSpoolRec s = {}; LsFilamentRec f = {}; LsVendorRec v = {};
+    if (sl >= 0) (void)lsStoreGetSpool(st, sl, s);
+    const int fs = s.filament_id ? lsStoreFindFilamentById(st, s.filament_id) : -1;
+    if (fs >= 0) (void)lsStoreGetFilament(st, fs, f);
+    if (f.id) {
+      const int vs = lsStoreFindVendorById(st, f.vendor_id);
+      if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
+    }
+    jwSpool(w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+  } else if (c.type == LS_TYPE_FILAMENT) {
+    const int sl = lsStoreFindFilamentById(st, c.id);
+    LsFilamentRec f = {}; LsVendorRec v = {};
+    if (sl >= 0) (void)lsStoreGetFilament(st, sl, f);
+    const int vs = f.vendor_id ? lsStoreFindVendorById(st, f.vendor_id) : -1;
+    if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
+    jwFilament(w, f, v.id ? &v : nullptr);
+  } else if (c.type == LS_TYPE_VENDOR) {
+    const int sl = lsStoreFindVendorById(st, c.id);
+    LsVendorRec v = {};
+    if (sl >= 0) (void)lsStoreGetVendor(st, sl, v);
+    jwVendor(w, v);
+  } else {
+    jwRaw(w, "null");
+  }
+}
+
 static void routes(WebServer& srv) {
   srv.on("/api/inventory/list", HTTP_GET, [&srv]() {
     if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
@@ -316,19 +433,71 @@ static void routes(WebServer& srv) {
     if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
     const uint32_t since = srv.hasArg("since")
         ? (uint32_t)strtoul(srv.arg("since").c_str(), nullptr, 10) : 0;
+    long limit = srv.hasArg("limit") ? srv.arg("limit").toInt() : 50;
+    if (limit < 1) limit = 1;
+    if (limit > 50) limit = 50;
     localInventoryLock();
     const LsStore* st = localInventoryStore();
     if (!st) { localInventoryUnlock(); srv.send(503, "application/json", "{\"error\":\"not ready\"}"); return; }
     const uint32_t seq = st->seq;
+    const bool resync = since > seq || lsStoreFullResyncRequired(st, since);
     char id[LS_INV_ID_CHARS + 1];
     snprintf(id, sizeof(id), "%s", st->inventory_id);
+    char* buf = pageBuf();
+    srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    srv.send(200, "application/json", "");
+    srv.sendContent("{\"format_version\":1,\"inventory_id\":\"");
+    srv.sendContent(id);
+    char small[128];
+    snprintf(small, sizeof(small), "\",\"from_seq\":%u,", (unsigned)since);
+    srv.sendContent(small);
+    if (resync) {
+      snprintf(small, sizeof(small),
+               "\"to_seq\":%u,\"more\":false,\"full_resync_required\":true,\"changes\":[]}",
+               (unsigned)seq);
+      srv.sendContent(small);
+      srv.sendContent("");
+    } else {
+      srv.sendContent("\"full_resync_required\":false,\"changes\":[");
+    }
+    if (!resync) {
+      uint32_t cursor = since;
+      bool first = true;
+      long emitted = 0;
+      bool more = false;
+      size_t bytes = 0;
+      while (buf && emitted < limit && bytes < 24576) {
+        LsChange c;
+        if (!nextChange(st, cursor, &c)) break;
+        Jw w; jwInit(&w, buf, INV_PAGE_BUF);
+        jwCh(&w, '{');
+        jwStr(&w, "seq"); jwCh(&w, ':'); jwU(&w, c.seq); jwCh(&w, ',');
+        jwStr(&w, "type"); jwCh(&w, ':'); jwStr(&w, typeName(c.type)); jwCh(&w, ',');
+        jwStr(&w, "op"); jwCh(&w, ':'); jwStr(&w, c.del ? "delete" : "upsert"); jwCh(&w, ',');
+        jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, c.key); jwCh(&w, ',');
+        jwStr(&w, "updated_at"); jwCh(&w, ':'); jwU(&w, c.seq); jwCh(&w, ',');
+        jwStr(&w, "data"); jwCh(&w, ':');
+        emitChangeData(&w, st, c);
+        jwCh(&w, '}');
+        if (!w.ok) break;
+        if (!first) srv.sendContent(",");
+        first = false;
+        srv.sendContent(buf, w.pos);
+        bytes += w.pos;
+        cursor = c.seq;
+        emitted++;
+      }
+      if (emitted == limit) {
+        LsChange peek;
+        more = nextChange(st, cursor, &peek);
+      }
+      if (!more && cursor < seq) cursor = seq;
+      snprintf(small, sizeof(small), "],\"more\":%s,\"to_seq\":%u}", more ? "true" : "false",
+               (unsigned)cursor);
+      srv.sendContent(small);
+      srv.sendContent("");
+    }
     localInventoryUnlock();
-    char out[260];
-    snprintf(out, sizeof(out),
-             "{\"format_version\":1,\"inventory_id\":\"%s\",\"from_seq\":%u,\"to_seq\":%u,"
-             "\"more\":false,\"full_resync_required\":%s,\"changes\":[]}",
-             id, (unsigned)since, (unsigned)seq, since < seq ? "true" : "false");
-    srv.send(200, "application/json", out);
   });
 
   srv.on("/api/inventory/changes/ack", HTTP_POST, [&srv]() {
