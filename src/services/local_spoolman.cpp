@@ -243,7 +243,7 @@ static void emitSpoolListed(const LsSpoolmanCtx& ctx, Jw& w, const LsSpoolRec& s
   lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
   if (!first) jwCh(&w, ',');
   first = false;
-  jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+  jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
 }
 
 // Copies a query value into a local buffer (qsGet() uses one shared buffer,
@@ -259,6 +259,8 @@ static int spoolList(const LsSpoolmanCtx& ctx, const char* query, Jw& w) {
   const bool arch = qAllowArchived(query);
   char tag[80] = "";
   const bool hasTag = qsCopy(query, "tag", tag, sizeof(tag));
+  char wantKey[LS_KEY_CHARS + 8] = "";
+  const bool hasKey = qExact(query, "extra.ss_key", wantKey, sizeof(wantKey));
   char sort[16] = "";
   (void)qsCopy(query, "sort", sort, sizeof(sort));
   char lim[16] = "";
@@ -276,6 +278,7 @@ static int spoolList(const LsSpoolmanCtx& ctx, const char* query, Jw& w) {
       if (lsStoreGetSpool(ctx.store, (int)i, s) != LS_OK) continue;
       if (!arch && s.archived) continue;
       if (hasTag && !spoolHasTag(s, tag)) continue;
+      if (hasKey && strncmp(s.ss_key, wantKey, LS_KEY_CHARS) != 0) continue;
       if (!desc) {
         if (limit > 0 && emitted >= limit) break;
         emitSpoolListed(ctx, w, s, first);
@@ -328,7 +331,11 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
   }
   if (!strcmp(path, "/api/v1/setting/base_url")) {
     if (!get) return err(&w, 501, "", "not built");
-    jwRaw(&w, "{\"value\":\"\\\"\\\"\"}");
+    char raw[200];
+    snprintf(raw, sizeof(raw), "\"%s\"", ctx.base_url ? ctx.base_url : "");
+    jwCh(&w, '{');
+    jwStr(&w, "value"); jwCh(&w, ':'); jwStr(&w, raw);
+    jwCh(&w, '}');
     return 200;
   }
 
@@ -459,7 +466,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       (void)lsStoreGetSpool(ctx.store, slot, s);
       lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
       jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwU(&w, s.id); jwCh(&w, ',');
-      jwStr(&w, "spool"); jwCh(&w, ':'); jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      jwStr(&w, "spool"); jwCh(&w, ':'); jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
     } else {
       jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwRaw(&w, "null");
     }
@@ -713,7 +720,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       LsFilamentRec f;
       LsVendorRec v;
       lookupFilamentVendor(ctx.store, filament_id, &f, &v);
-      jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
       return 201;
     }
     return err(&w, 405, "", "method");
@@ -773,7 +780,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       LsFilamentRec f;
       LsVendorRec v;
       lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
-      jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
       return 200;
     }
     if (tail[0] == '/' && strncmp(tail + 1, "tag", 3) == 0) {
@@ -823,7 +830,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
         LsFilamentRec f;
         LsVendorRec v;
         lookupFilamentVendor(ctx.store, after.filament_id, &f, &v);
-        jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr);
+        jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
         return 200;
       }
       if (tail[4] == '/' && del) {
@@ -877,7 +884,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
     LsFilamentRec f;
     LsVendorRec v;
     lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
-    if (get) { jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr); return 200; }
+    if (get) { jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url); return 200; }
     if (del) return deleteTarget(ctx, LS_TYPE_SPOOL, id, w);
     if (patch) {
       // Conflict protection: a PATCH carrying a stale rev_seq answers 409 LS-19.
@@ -914,7 +921,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       uint8_t ent[LS_ENTRY_OVERHEAD + 256];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
       if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
-      jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr);
+      jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
       return 200;
     }
     return err(&w, 405, "", "method");

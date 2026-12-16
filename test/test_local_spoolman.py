@@ -53,7 +53,7 @@ int main() {
   assert(lsStoreAddSpool(&g_st, s) == LS_OK);
 
   LsCatalogIo cio = { nullptr, nullptr, 0 };
-  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio };
+  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio, nullptr };
   char out[2048];
 
   // health / info
@@ -74,6 +74,13 @@ int main() {
   assert(call(ctx, "GET", "/api/v1/spool/12", nullptr, nullptr, out, sizeof(out)) == 200);
   assert(strstr(out, "\"remaining_weight\":1000") != nullptr);
   assert(strstr(out, "Shelf A") != nullptr);
+  // url field (label QR link) and the move search by extra.ss_key
+  ctx.base_url = "http://scale.local";
+  assert(call(ctx, "GET", "/api/v1/spool/12", nullptr, nullptr, out, sizeof(out)) == 200);
+  assert(strstr(out, "http://scale.local/s/KEY00012") != nullptr);
+  ctx.base_url = nullptr;
+  assert(call(ctx, "GET", "/api/v1/spool", "extra.ss_key=%22KEY00012%22", nullptr, out, sizeof(out)) == 200);
+  assert(strstr(out, "\"id\":12") != nullptr);
   assert(call(ctx, "GET", "/api/v1/spool/999", nullptr, nullptr, out, sizeof(out)) == 404);
 
   // vendor / filament lists

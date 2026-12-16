@@ -5138,6 +5138,12 @@ const char* const STRINGS[][3] = {
   { "Charge",
     "Lot",
     "Lot" },  // STR_W_INV_LOT
+  { "Basis-Adresse für QR-Links",
+    "Base address for QR links",
+    "Base des liens QR" },  // STR_W_INV_BASE
+  { "Leer lassen für die Adresse der Waage.",
+    "Leave empty for the scale's address.",
+    "Vide : adresse de la balance." },  // STR_W_INV_BASE_HINT
 };
 
 StringID tagWriteResultString(uint8_t code) {

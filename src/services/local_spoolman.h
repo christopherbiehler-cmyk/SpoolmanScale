@@ -28,6 +28,8 @@ struct LsSpoolmanCtx {
   // The filament catalog file for /api/v1/external/... (P4). Zeroed when no
   // catalog is available: those routes then answer 404 LS-10.
   LsCatalogIo catalog;
+  // Base address for the spool url field (P5 label QR links); null = none.
+  const char* base_url;
 };
 
 struct LsSpoolmanReq {

@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <SD.h>
+#include <WiFi.h>
 #include <errno.h>
 #include <esp_heap_caps.h>
 #include <esp_partition.h>
@@ -539,11 +540,33 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     cio.read = catHwRead;
     cio.size = (uint32_t)LS_CATALOG_FILE_BYTES;
   }
-  LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr, cio };
+  char base[96];
+  (void)localInventoryBaseUrl(base, sizeof(base));
+  LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr, cio,
+                        base[0] ? base : nullptr };
   const int code = lsSpoolmanHandle(ctx, req, out, out_size);
   xSemaphoreGive(s_lock);
   *status = code;
   return true;
+}
+
+size_t localInventoryBaseUrl(char* out, size_t n) {
+  if (!out || n < 8) return 0;
+  out[0] = '\0';
+  String b = prefsGetString("ls_base", "");
+  b.trim();
+  if (b.length()) {
+    if (!b.startsWith("http://") && !b.startsWith("https://")) b = "http://" + b;
+    while (b.length() > 8 && b.endsWith("/")) b.remove(b.length() - 1);
+    if ((size_t)b.length() >= n) return 0;
+    snprintf(out, n, "%s", b.c_str());
+    return strlen(out);
+  }
+  if (!wifi_ok) return 0;
+  IPAddress ip = WiFi.localIP();
+  if (ip == IPAddress(0, 0, 0, 0)) return 0;
+  snprintf(out, n, "http://%s", ip.toString().c_str());
+  return strlen(out);
 }
 
 void localInventoryLock() {

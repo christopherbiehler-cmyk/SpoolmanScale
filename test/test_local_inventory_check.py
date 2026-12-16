@@ -37,7 +37,7 @@ static bool commitApply(void* ctx, const uint8_t* entry, size_t len) {
 }
 
 static LsCatalogIo g_cio = { nullptr, nullptr, 0 };
-static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio };
+static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio, nullptr };
 
 static void seed(void) {
   lsStoreInit(&g_st, "7K3M9QPX", 0);

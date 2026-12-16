@@ -65,6 +65,10 @@ bool localCatalogUploadEnd(bool aborted);
 // worker; the loop performs the card read in localStorageTick().
 bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len);
 
+// Base address for the spool url field (label QR links), without a trailing
+// slash. Stored ls_base or http://<ip> while the WiFi has an address.
+size_t localInventoryBaseUrl(char* out, size_t n);
+
 // Direct access for the web pages on the loop task (list, export, state box).
 // Lock before touching the store; unlock when done.
 void localInventoryLock();

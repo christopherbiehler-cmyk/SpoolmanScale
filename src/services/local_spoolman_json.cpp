@@ -209,7 +209,8 @@ void jwFilament(Jw* w, const LsFilamentRec& f, const LsVendorRec* v) {
   jwCh(w, '}');
 }
 
-void jwSpool(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, const LsVendorRec* v) {
+void jwSpool(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, const LsVendorRec* v,
+             const char* base_url) {
   jwCh(w, '{');
   jwStr(w, "id"); jwCh(w, ':'); jwU(w, s.id); jwCh(w, ',');
   jwStr(w, "registered"); jwCh(w, ':'); jwDate(w, s.registered ? s.registered : s.updated_at); jwCh(w, ',');
@@ -251,6 +252,12 @@ void jwSpool(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, const LsVendorR
     jwCh(w, '}');
   }
   jwCh(w, ']');
+  if (base_url && base_url[0]) {
+    char url[160];
+    snprintf(url, sizeof(url), "%s/s/%s", base_url, s.ss_key);
+    jwCh(w, ',');
+    jwStr(w, "url"); jwCh(w, ':'); jwStr(w, url);
+  }
   jwCh(w, '}');
 }
 

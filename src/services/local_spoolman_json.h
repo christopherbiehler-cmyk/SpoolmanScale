@@ -25,4 +25,5 @@ void jwDate(Jw* w, uint32_t epoch);
 
 void jwVendor(Jw* w, const LsVendorRec& v);
 void jwFilament(Jw* w, const LsFilamentRec& f, const LsVendorRec* v);
-void jwSpool(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, const LsVendorRec* v);
+void jwSpool(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, const LsVendorRec* v,
+             const char* base_url = nullptr);

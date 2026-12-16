@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <WebServer.h>
+#include <uri/UriBraces.h>
 #include <esp_heap_caps.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "services/backend_profiles.h"
 #include "services/local_spoolman_json.h"
 #include "services/prefs_store.h"
+#include "services/spool_link_rules.h"
 #include "web/web_access.h"
 #include "web/web_shell.h"
 // Last on purpose: T() is a macro, see page_backend.cpp.
@@ -48,7 +50,7 @@ static void sendSpoolObj(WebServer& srv, const LsStore* st, const LsSpoolRec& s,
     const int vs = lsStoreFindVendorById(st, f.vendor_id);
     if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
   }
-  jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+  jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, nullptr);
   if (!w.ok) return;
   if (!*first) srv.sendContent(",");
   *first = false;
@@ -158,7 +160,15 @@ static String body() {
          "<span class='msg' id='iv-m'></span>"
          "<p class='note' id='iv-b'></p>"
          "<a class='go' id='iv-d' href='/api/inventory/export' download='inventory.json'></a>"
-         "<p class='note' id='iv-o'></p></div>"
+         "<p class='note' id='iv-o'></p>"
+         "<div class='field'><label>");
+  h += T(STR_W_INV_BASE);
+  h += F("</label><div class='inrow'><input id='iv-base' type='text' maxlength='79' spellcheck='false'>"
+         "<button class='quiet' id='iv-bs'>");
+  h += T(STR_W_SAVE);
+  h += F("</button><span class='msg' id='iv-bm'></span></div><span class='hint'>");
+  h += T(STR_W_INV_BASE_HINT);
+  h += F("</span></div></div>"
          "<div class='card wide'><div id='iv-l'><p class='hint'>");
   h += T(STR_W_LOADING);
   h += F("</p></div></div><div class='card wide'><h2>");
@@ -256,6 +266,7 @@ static String body() {
          "const age=(ts&&IST.now)?Math.floor((IST.now-ts)/86400):-1;"
          "$('iv-o').textContent=(age>=30)?IM.old:'';"
          "$('iv-d').textContent=IM.dl;"
+         "$('iv-base').value=IST.base||'';"
          "$('iv-st').textContent='seq '+IST.seq+(IST.catalog_age>=0?', catalog '+IST.catalog_age+' d':'')+(IST.card?', SD':'');"
          "if(IV.length)ivDraw();});}"
          "function ivLoad(){"
@@ -269,6 +280,10 @@ static String body() {
          "$('iv-f').addEventListener('change',function(){IF=this.value;ivDraw();});"
          "$('iv-s').addEventListener('change',function(){IS=this.value;ivDraw();});"
          "$('iv-r').addEventListener('click',ivLoad);"
+         "$('iv-bs').addEventListener('click',function(){"
+         "postFlash('/api/inventory/base',$('iv-base').value,'iv-bm',3000);});"
+         "const qp=new URLSearchParams(location.search).get('spool');"
+         "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';}"
          "ivLoad();"
          "setInterval(()=>{if(!document.hidden)ivLoad();},5000);}");
   h += F("</script>");
@@ -353,7 +368,7 @@ static void emitChangeData(Jw* w, const LsStore* st, const LsChange& c) {
       const int vs = lsStoreFindVendorById(st, f.vendor_id);
       if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
     }
-    jwSpool(w, s, f.id ? &f : nullptr, v.id ? &v : nullptr);
+    jwSpool(w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, nullptr);
   } else if (c.type == LS_TYPE_FILAMENT) {
     const int sl = lsStoreFindFilamentById(st, c.id);
     LsFilamentRec f = {}; LsVendorRec v = {};
@@ -506,6 +521,47 @@ static void routes(WebServer& srv) {
     srv.send(200, "application/json", "{\"ok\":true}");
   });
 
+  srv.on("/api/inventory/base", HTTP_POST, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_CONFIG, T(STR_W_NAV_INVENTORY))) return;
+    String b = srv.arg("plain");
+    b.trim();
+    if (b.length() == 0) {
+      prefsRemoveKey("ls_base");
+      srv.send(200, "text/plain", T(STR_W_SAVED));
+      return;
+    }
+    if (!b.startsWith("http://") && !b.startsWith("https://")) b = "http://" + b;
+    while (b.length() > 8 && b.endsWith("/")) b.remove(b.length() - 1);
+    bool ok = b.length() <= 79;
+    for (size_t i = 0; ok && i < b.length(); i++) if (!spoolLinkCharOk(b[i])) ok = false;
+    if (!ok) { srv.send(400, "text/plain", T(STR_W_ERROR)); return; }
+    prefsPutString("ls_base", b.c_str());
+    srv.send(200, "text/plain", T(STR_W_SAVED));
+  });
+
+  srv.on(UriBraces("/s/{}"), HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", "Not found"); return; }
+    if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
+    const String key = srv.pathArg(0);
+    uint32_t id = 0;
+    localInventoryLock();
+    const LsStore* st = localInventoryStore();
+    if (st) {
+      for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+        LsSpoolRec sp;
+        if (lsStoreGetSpool(st, (int)i, sp) != LS_OK) continue;
+        if (strncmp(sp.ss_key, key.c_str(), LS_KEY_CHARS) == 0) { id = sp.id; break; }
+      }
+    }
+    localInventoryUnlock();
+    if (!id) { srv.send(404, "text/plain", "Not found"); return; }
+    char loc[48];
+    snprintf(loc, sizeof(loc), "/inventory?spool=%u", (unsigned)id);
+    srv.sendHeader("Location", loc);
+    srv.send(302, "text/plain", "");
+  });
+
   srv.on("/api/inventory/status", HTTP_GET, [&srv]() {
     if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
     if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
@@ -517,15 +573,20 @@ static void routes(WebServer& srv) {
     int cat_age = -1;
     if (ci.present && ci.build_time && now > 1000000000 && (uint32_t)now >= ci.build_time)
       cat_age = (int)(((uint32_t)now - ci.build_time) / 86400u);
-    char out[360];
-    snprintf(out, sizeof(out),
-             "{\"ready\":%s,\"active\":%d,\"seq\":%u,\"last_backup\":%u,\"now\":%u,"
-             "\"catalog_age\":%d,\"catalog_entries\":%u,\"card\":%s,\"dirty\":%s,"
-             "\"current\":%u}",
-             si.ready ? "true" : "false", (int)active, (unsigned)si.seq, (unsigned)backup,
-             (unsigned)(now > 1000000000 ? now : 0), cat_age, (unsigned)ci.entries,
-             si.card ? "true" : "false", si.dirty ? "true" : "false",
-             (unsigned)(sm_id > 0 ? sm_id : 0));
+    char base[96];
+    (void)localInventoryBaseUrl(base, sizeof(base));
+    String out = F("{\"ready\":");
+    out += si.ready ? F("true") : F("false");
+    out += F(",\"active\":"); out += String((int)active);
+    out += F(",\"seq\":"); out += String((unsigned)si.seq);
+    out += F(",\"last_backup\":"); out += String((unsigned)backup);
+    out += F(",\"now\":"); out += String((unsigned)(now > 1000000000 ? now : 0));
+    out += F(",\"catalog_age\":"); out += String(cat_age);
+    out += F(",\"catalog_entries\":"); out += String((unsigned)ci.entries);
+    out += F(",\"card\":"); out += si.card ? F("true") : F("false");
+    out += F(",\"dirty\":"); out += si.dirty ? F("true") : F("false");
+    out += F(",\"current\":"); out += String((unsigned)(sm_id > 0 ? sm_id : 0));
+    out += F(",\"base\":\""); out += jsonEsc(base); out += F("\"}");
     srv.send(200, "application/json", out);
   });
 }
