@@ -203,6 +203,10 @@ void localStorageTick() {
     calm = !tag_present && !webBrowserSeenWithin(LS_QUIET_MS) && !backendListBusy() &&
            displayQuietFor(LS_QUIET_MS);
   }
+  // One step may carry out card I/O (a 4 KB stand piece, a verify read).
+  // A worker calling localStorageAppendEntry() briefly waits for the lock
+  // then; keep this critical section short in P3 so append never stalls
+  // behind a long verify.
   const uint32_t now = (uint32_t)millis();
   xSemaphoreTake(s_lock, portMAX_DELAY);
   lsStorageStep(s_dev, calm, now);

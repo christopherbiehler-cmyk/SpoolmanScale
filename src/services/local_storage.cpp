@@ -427,6 +427,10 @@ LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
   }
   dev->has_inventory = lsStorageCardHasInventory(io) ? 1 : 0;
   if (!dev->has_inventory) {
+    // A card without an inventory has no id to compare the journal against,
+    // so a leftover journal is not flagged here as LS-08; the setup (P3)
+    // erases the 16 sectors for the new inventory. A "card from another
+    // scale / Erase" flow reaches the LS-07 question via the present branch.
     journalScan(dev);
     dev->boot_status = LS_ERR_NO_STAND;
     return LS_ERR_NO_STAND;
@@ -689,6 +693,10 @@ LsStatus lsStorageSetup(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
   dev->j.released_seq = 0;
   dev->j.last_seq = 0;
   dev->j.next_ready = 0;
+  // README.txt and info.json are written before the first stand is verified;
+  // a power cut during setup leaves a marker without a valid stand (boot then
+  // answers LS-06). Setup is one explicit, repeatable step (P3), so this only
+  // matters for the device test flow.
   if (!writeReadme(dev)) return LS_ERR_CARD_BAD;
   (void)lsStorageWriteInfo(dev);
   return LS_OK;
