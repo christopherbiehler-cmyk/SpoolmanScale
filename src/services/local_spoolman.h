@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "services/local_catalog.h"
 #include "services/local_store.h"
 
 // ============================================================
@@ -24,6 +25,9 @@ struct LsSpoolmanCtx {
   LsArchiveIndex* archive;
   bool (*commit)(void* ctx, const uint8_t* entry, size_t len);
   void* commit_ctx;
+  // The filament catalog file for /api/v1/external/... (P4). Zeroed when no
+  // catalog is available: those routes then answer 404 LS-10.
+  LsCatalogIo catalog;
 };
 
 struct LsSpoolmanReq {

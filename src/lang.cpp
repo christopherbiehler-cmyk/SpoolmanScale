@@ -5051,6 +5051,33 @@ const char* const STRINGS[][3] = {
   { "Karte fehlt",
     "Card missing",
     "Pas de carte" },  // STR_LOCAL_CARD_MISSING
+  { "Filamentkatalog",
+    "Filament catalog",
+    "Catalogue" },  // STR_LOCAL_CAT_TITLE
+  { "Katalog fehlt, im Browser laden.",
+    "Catalog missing, load it here.",
+    "Catalogue absent, à charger ici." },  // STR_LOCAL_CAT_NONE
+  { "Katalog: %d Tage alt, %d Einträge.",
+    "Catalog: %d days old, %d entries.",
+    "Catalogue : %d jours, %d entrées." },  // STR_LOCAL_CAT_AGE
+  { "Katalog ist älter als 30 Tage, bitte neu laden.",
+    "Catalog is older than 30 days, please load again.",
+    "Catalogue de plus de 30 jours, rechargez." },  // STR_LOCAL_CAT_OLD
+  { "Katalog laden",
+    "Load catalog",
+    "Charger" },  // STR_LOCAL_CAT_LOAD
+  { "Katalog ist aktuell.",
+    "Catalog is up to date.",
+    "Catalogue à jour." },  // STR_LOCAL_CAT_SAME
+  { "Katalog geladen: %d Einträge.",
+    "Catalog loaded: %d entries.",
+    "Chargé : %d entrées." },  // STR_LOCAL_CAT_DONE
+  { "Lade Katalog...",
+    "Loading catalog...",
+    "Chargement..." },  // STR_LOCAL_CAT_WAIT
+  { "Katalog laden fehlgeschlagen.",
+    "Loading the catalog failed.",
+    "Échec du chargement." },  // STR_LOCAL_CAT_ERR
 };
 
 StringID tagWriteResultString(uint8_t code) {

@@ -34,6 +34,7 @@
 #include "web/web_jobs.h"
 #include "web/pages/page_backend_embed.h"
 #include "web/pages/page_backend_local.h"
+#include "web/pages/page_local_catalog.h"
 #include "web/pages/page_backend_marks.h"
 #include "web/pages/page_backend_online.h"
 #include "web/pages/page_backend_sets.h"
@@ -141,6 +142,8 @@ static String body() {
     }
   }
   h += F("</div>");
+
+  if (backendProfileIsLocal()) h += backendCatalogCard();
 
   h += backendOnlineCards();
 
@@ -534,6 +537,7 @@ static String body() {
          "load();");
   h += backendOnlineScript();
   h += backendLocalScript();
+  h += backendCatalogScript();
   h += F("</script>");
   return h;
 }
@@ -605,6 +609,7 @@ static void routes(WebServer &srv) {
   backendSetsRoutes(srv);
   backendOnlineRoutes(srv);
   backendLocalRoutes(srv);
+  backendCatalogRoutes(srv);
 
   // Switching the backend. Only the intent is recorded: this runs in the loop
   // task, already deep in the WebServer stack, and backendApplyMode() rebuilds

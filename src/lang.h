@@ -2298,6 +2298,15 @@ enum StringID {
   STR_LOCAL_BACKUP_REMIND,  // Local inventory: backup reminder on the display
   STR_LOCAL_CARD_BAD,  // Local inventory: card not readable (LS-03)
   STR_LOCAL_CARD_MISSING,  // Local inventory: card missing at boot (LS-02)
+  STR_LOCAL_CAT_TITLE,
+  STR_LOCAL_CAT_NONE,
+  STR_LOCAL_CAT_AGE,
+  STR_LOCAL_CAT_OLD,
+  STR_LOCAL_CAT_LOAD,
+  STR_LOCAL_CAT_SAME,
+  STR_LOCAL_CAT_DONE,
+  STR_LOCAL_CAT_WAIT,
+  STR_LOCAL_CAT_ERR,
   STR_COUNT
 };
 

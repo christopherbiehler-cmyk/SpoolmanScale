@@ -114,7 +114,7 @@ static void urlDecode(const char* in, char* out, size_t n) {
       const int b = (lo >= '0' && lo <= '9') ? lo - '0' : (lo >= 'A' && lo <= 'F') ? lo - 'A' + 10 : (lo >= 'a' && lo <= 'f') ? lo - 'a' + 10 : -1;
       if (a >= 0 && b >= 0) { out[o++] = (char)((a << 4) | b); p += 2; continue; }
     }
-    out[o++] = *p;
+    out[o++] = (*p == '+') ? ' ' : *p;
   }
   out[o] = '\0';
 }
@@ -131,6 +131,16 @@ static bool qExact(const char* query, const char* key, char* out, size_t n) {
     memmove(dec, dec + 1, len - 2);
     dec[len - 2] = '\0';
   }
+  snprintf(out, n, "%s", dec);
+  return true;
+}
+
+// A plain (unquoted) query value, percent-decoded. False when the key is absent.
+static bool qPlain(const char* query, const char* key, char* out, size_t n) {
+  const char* raw = qsGet(query, key);
+  if (!raw) { if (out && n) out[0] = '\0'; return false; }
+  char dec[160];
+  urlDecode(raw, dec, sizeof(dec));
   snprintf(out, n, "%s", dec);
   return true;
 }
@@ -910,9 +920,25 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
     return err(&w, 405, "", "method");
   }
 
-  // --- external filament database: no catalog until PR 4 ---
+  // --- external filament database: the card catalog (light form, P4) ---
   if (!strncmp(path, "/api/v1/external/", 17)) {
-    return err(&w, 404, "", "no catalog");
+    const char* rest = path + 17;
+    if (!strcmp(rest, "manufacturer")) {
+      const int st = lsCatalogIndexJson(ctx.catalog, out, out_size);
+      if (st == 404) return err(&w, 404, "LS-10", "catalog missing");
+      if (st == 422) return err(&w, 422, "LS-11", "catalog damaged");
+      return st;
+    }
+    if (!strcmp(rest, "filament")) {
+      char maker[72] = "", material[40] = "";
+      (void)qPlain(query, "manufacturer", maker, sizeof(maker));
+      (void)qPlain(query, "material", material, sizeof(material));
+      const int st = lsCatalogListJson(ctx.catalog, maker, material, out, out_size);
+      if (st == 404) return err(&w, 404, "LS-10", "catalog missing");
+      if (st == 422) return err(&w, 422, "LS-11", "catalog damaged");
+      return st;
+    }
+    return err(&w, 404, "", "not built");
   }
 
   return err(&w, 404, "", "unknown route");

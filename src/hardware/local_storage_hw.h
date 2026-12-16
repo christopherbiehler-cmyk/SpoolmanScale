@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "services/local_catalog.h"
 #include "services/local_spoolman.h"
 #include "services/local_storage.h"
 
@@ -44,6 +45,25 @@ LsStatus localStorageAppendEntry(const uint8_t* entry, size_t len);
 bool localStorageTestRequestSetup();
 bool localStorageTestRequestState();
 size_t localStorageTestJson(char* out, size_t n);
+
+// ---- filament catalog on the card (P4) ----
+struct LocalCatalogInfo {
+  bool present;
+  uint32_t entries;
+  uint32_t pairs;
+  uint32_t build_time;
+  uint32_t payload_crc;
+};
+void localCatalogRefresh();
+LocalCatalogInfo localCatalogInfo();
+// Web upload (loop task): the file arrives in chunks; the header is written
+// last, so an aborted upload leaves the previous catalog active.
+bool localCatalogUploadBegin(uint32_t total_len);
+bool localCatalogUploadChunk(const uint8_t* data, uint32_t len);
+bool localCatalogUploadEnd(bool aborted);
+// Emulator I/O: reads a block of the active catalog file. Called from a
+// worker; the loop performs the card read in localStorageTick().
+bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len);
 
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.
