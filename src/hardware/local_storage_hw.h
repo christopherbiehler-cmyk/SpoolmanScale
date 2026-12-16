@@ -44,6 +44,7 @@ LsStatus localStorageAppendEntry(const uint8_t* entry, size_t len);
 
 // Test build routes (behind GATE_MAINT): pending flags carried out by the loop.
 bool localStorageTestRequestSetup();
+bool localStorageTestRequestNew();
 bool localStorageTestRequestState();
 size_t localStorageTestJson(char* out, size_t n);
 

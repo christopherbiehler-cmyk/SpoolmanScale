@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Device tests of the local inventory (P6) against the test build.
+
+Subcommands:
+  c1  endurance run and budgets (400 spools, 1000 weighings, restart, export/import)
+  c2  power failure series with a Shelly plug (local API)
+  c3  forced error codes (LS-04, LS-05, LS-06, LS-11, LS-18, LS-20)
+
+Writes a Markdown report for the pull request (--out, default stdout).
+Standard library only. Needs the test build (LOCAL_TEST_ROUTES), the web
+interface switched on and maintenance access (GATE_MAINT).
+"""
+import argparse
+import json
+import random
+import statistics
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+HTTP_TIMEOUT = 15.0
+POLL_S = 0.1
+
+
+class Device:
+    def __init__(self, base, timeout=HTTP_TIMEOUT):
+        self.base = base.rstrip("/")
+        self.timeout = timeout
+        self.opener = urllib.request.build_opener()
+
+    def request(self, method, path, body=None, headers=None, timeout=None):
+        url = self.base + path
+        data = None
+        hdr = dict(headers or {})
+        if body is not None:
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            data = body
+        req = urllib.request.Request(url, data=data, method=method, headers=hdr)
+        try:
+            with self.opener.open(req, timeout=timeout or self.timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            return 0, str(e).encode()
+
+    def get_json(self, path):
+        st, body = self.request("GET", path)
+        try:
+            return st, json.loads(body.decode("utf-8"))
+        except Exception:
+            return st, None
+
+    def post(self, path, body=""):
+        return self.request("POST", path, body.encode("utf-8") if isinstance(body, str) else body,
+                            {"Content-Type": "text/plain"})
+
+    def post_json(self, path, obj):
+        st, body = self.post(path, json.dumps(obj))
+        try:
+            return st, json.loads(body.decode("utf-8"))
+        except Exception:
+            return st, None
+
+    def upload(self, path, field, filename, data):
+        boundary = "----ls" + uuid.uuid4().hex
+        pre = ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+               "Content-Type: application/json\r\n\r\n" % (boundary, field, filename)).encode()
+        post = ("\r\n--%s--\r\n" % boundary).encode()
+        body = pre + data + post
+        st, resp = self.request("POST", path, body,
+                                {"Content-Type": "multipart/form-data; boundary=" + boundary},
+                                timeout=60.0)
+        try:
+            return st, json.loads(resp.decode("utf-8"))
+        except Exception:
+            return st, None
+
+    def status(self):
+        st, d = self.get_json("/api/local/test/status")
+        return d if st == 200 else None
+
+    def reachable(self):
+        try:
+            st, _ = self.request("GET", "/api/local/test/status", timeout=3.0)
+            return st != 0
+        except Exception:
+            return False
+
+
+def wait_until(fn, timeout, sleep=POLL_S):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        v = fn()
+        if v:
+            return v
+        time.sleep(sleep)
+    return None
+
+
+def wait_ready(dev, timeout=90.0):
+    def ok():
+        s = dev.status()
+        if s and s.get("inited") and not s.get("loading") and not s.get("importing"):
+            return s
+        return None
+    return wait_until(ok, timeout)
+
+
+def mark(ok, detail=""):
+    return ("grün" if ok else "rot") + ((" (" + detail + ")") if detail else "")
+
+
+# ---------------------------------------------------------------- C1
+
+def cmd_c1(args):
+    dev = Device(args.base)
+    lines = ["# C1 Dauerlauf und Budgets", "",
+             "Basis: %s" % args.base, "Datum: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), ""]
+    s = dev.status()
+    if not s:
+        print("device not reachable or test build missing", file=sys.stderr)
+        return 2
+
+    # Fresh inventory
+    dev.post("/api/local/test/new")
+    time.sleep(1.5)
+    s = wait_ready(dev, 60)
+    if not s:
+        print("new inventory did not become ready", file=sys.stderr)
+        return 2
+    base_heap = s.get("heap_free", 0)
+    base_psram = s.get("psram_free", 0)
+    psram_size = s.get("psram_size", 0)
+
+    # Vendor + filament
+    st, v = dev.post_json("/api/v1/vendor", {"name": "TestVendor", "empty_spool_weight": 200})
+    vendor_id = v.get("id") if isinstance(v, dict) else None
+    st2, f = dev.post_json("/api/v1/filament", {
+        "name": "Test PLA", "material": "PLA", "vendor_id": vendor_id, "density": 1.24,
+        "diameter": 1.75, "weight": 1000, "spool_weight": 200, "color_hex": "336699"})
+    filament_id = f.get("id") if isinstance(f, dict) else None
+    if not vendor_id or not filament_id:
+        print("vendor/filament creation failed: %s %s" % (v, f), file=sys.stderr)
+        return 2
+
+    # 400 active spools
+    t0 = time.monotonic()
+    ids = []
+    for i in range(400):
+        st, sp = dev.post_json("/api/v1/spool", {
+            "filament_id": filament_id, "initial_weight": 1000, "remaining_weight": 1000,
+            "spool_weight": 200, "location": "Lager %d" % (i % 8)})
+        if st not in (200, 201) or not isinstance(sp, dict):
+            print("spool %d failed: HTTP %s %s" % (i + 1, st, sp), file=sys.stderr)
+            return 2
+        ids.append(sp["id"])
+    create_s = time.monotonic() - t0
+
+    # 1000 random weighings (PATCH remaining_weight)
+    expected = {}
+    rnd = random.Random(1234)
+    weigh_ms = []
+    t0 = time.monotonic()
+    for i in range(1000):
+        sid = rnd.choice(ids)
+        w = rnd.randint(0, 1000)
+        ta = time.monotonic()
+        st, _ = dev.request("PATCH", "/api/v1/spool/%d" % sid,
+                            json.dumps({"remaining_weight": w}).encode(),
+                            {"Content-Type": "text/plain"})
+        weigh_ms.append((time.monotonic() - ta) * 1000.0)
+        if st != 200:
+            print("weighing %d failed: HTTP %s" % (i + 1, st), file=sys.stderr)
+        expected[sid] = w
+    weigh_s = time.monotonic() - t0
+
+    # Tag answer time
+    uid = "04:AA:BB:CC:DD:EE:01"
+    dev.post_json("/api/v1/spool/%d/tag" % ids[0], {"uid": uid, "format": "ntag"})
+    scan_ms = []
+    for _ in range(100):
+        ta = time.monotonic()
+        st, _ = dev.request("POST", "/api/v1/tag/scan",
+                            json.dumps({"uid": "04AABBCCDDEE01"}).encode(),
+                            {"Content-Type": "text/plain"})
+        scan_ms.append((time.monotonic() - ta) * 1000.0)
+    scan_avg = statistics.mean(scan_ms)
+
+    s_mid = dev.status() or {}
+    heap_used = base_heap - s_mid.get("heap_free", base_heap)
+    heap_min = s_mid.get("heap_min", 0)
+    psram_used = (psram_size - s_mid.get("psram_free", psram_size)) if psram_size else -1
+    psram_total_used = psram_size - s_mid.get("psram_free", psram_size) if psram_size else -1
+
+    # Restart via API, measure start time and compare everything
+    dev.post("/api/restart")
+    time.sleep(1.0)
+    t0 = time.monotonic()
+    wait_until(dev.reachable, 60, 0.2)
+    s_after = wait_ready(dev, 90)
+    start_s = time.monotonic() - t0
+    mismatch = 0
+    if s_after:
+        st, lst = dev.get_json("/api/v1/spool?allow_archived=false")
+        if st == 200 and isinstance(lst, list):
+            got = {sp["id"]: sp.get("remaining_weight") for sp in lst}
+            if len(got) != 400:
+                mismatch += 1
+            for sid, w in expected.items():
+                g = got.get(sid)
+                if g is None or abs(float(g) - w) > 0.5:
+                    mismatch += 1
+        else:
+            mismatch += 1
+
+    # Stand duration
+    dev.post("/api/local/test/state")
+    t0 = time.monotonic()
+    stand_s = -1.0
+    end = time.monotonic() + 60
+    started = False
+    while time.monotonic() < end:
+        stt = dev.status() or {}
+        if stt.get("writing"):
+            started = True
+        if started and not stt.get("writing") and stt.get("stand_seq", 0) >= stt.get("seq", 0):
+            stand_s = time.monotonic() - t0
+            break
+        if not started and not stt.get("dirty") and stt.get("stand_seq", 0) >= stt.get("seq", 0):
+            # already written before the poll saw it
+            stand_s = time.monotonic() - t0
+            break
+        time.sleep(0.05)
+
+    # Export, clear, import, compare
+    st, exp = dev.request("GET", "/api/local/test/export", timeout=60)
+    export_ok = False
+    exported = None
+    try:
+        exported = json.loads(exp.decode("utf-8"))
+        export_ok = (st == 200 and isinstance(exported.get("spools"), list) and
+                     len(exported["spools"]) == 400)
+    except Exception:
+        export_ok = False
+    dev.post("/api/local/test/new")
+    time.sleep(1.5)
+    wait_ready(dev, 60)
+    st_imp, imp = (0, None)
+    if export_ok:
+        st_imp, imp = dev.upload("/api/local/test/import", "file", "backup.json", exp)
+        wait_until(lambda: not (dev.status() or {}).get("importing", True), 60, 0.2)
+        wait_ready(dev, 60)
+    import_ok = False
+    if export_ok and st_imp == 200:
+        st, lst = dev.get_json("/api/v1/spool?allow_archived=true")
+        if st == 200 and isinstance(lst, list) and len(lst) == 400:
+            got = {sp["id"]: sp.get("remaining_weight") for sp in lst}
+            want = {sp["id"]: sp.get("remaining_weight") for sp in exported["spools"]}
+            import_ok = got == want
+    elif export_ok:
+        import_ok = False
+
+    lines += ["## Messwerte", "",
+              "| Messung | Wert |", "|---|---|",
+              "| 400 Spulen anlegen | %.1f s (%.1f ms/Spule) |" % (create_s, create_s * 1000 / 400),
+              "| 1000 Wägungen | %.1f s (# %.1f ms, Median %.1f ms) |" % (
+                  weigh_s, statistics.mean(weigh_ms), statistics.median(weigh_ms)),
+              "| Antwortzeit Tag (scan) | # %.1f ms |" % scan_avg,
+              "| Interner RAM frei vorher/nachher | %d / %d B (belegt %d B) |" % (
+                  base_heap, s_mid.get("heap_free", 0), heap_used),
+              "| heap_min | %d B |" % heap_min,
+              "| PSRAM belegt | %d B von %d B |" % (psram_total_used, psram_size),
+              "| Neustart bis bereit | %.1f s |" % start_s,
+              "| Dauer eines Stands | %.1f s |" % stand_s,
+              "| Spulen nach Neustart abweichend | %d |" % mismatch,
+              "| Export | %s |" % mark(export_ok),
+              "| Import und Vergleich | %s |" % mark(import_ok), "",
+              "## Budgets", "",
+              "| Budget | Grenze | Ergebnis |", "|---|---|---|",
+              "| Firmware | < 150 KB mehr | im CI/PR gemessen |",
+              "| Interner RAM, Lager an | unter 1 KB mehr | %s |" % mark(heap_used < 1024, "%d B" % heap_used),
+              "| PSRAM, Lager an (400 aktiv) | unter 350 KB | %s |" % mark(
+                  0 <= psram_total_used < 350 * 1024, "%d B" % psram_total_used),
+              "| Antwortzeit Spule per Tag | unter 20 ms | %s |" % mark(scan_avg < 20.0, "%.1f ms" % scan_avg),
+              "| 400 aktiv nach Neustart | 0 Abweichungen | %s |" % mark(mismatch == 0, "%d" % mismatch),
+              "| Export -> leeren -> Import | gleich | %s |" % mark(import_ok),
+              "| 2.000 archivierte Spulen | Abnahme 400 + 2000 | rot (Archiv-Ablage im Store noch auf 400 begrenzt) |",
+              ""]
+    report = "\n".join(lines)
+    if args.out:
+        open(args.out, "w", encoding="utf-8").write(report + "\n")
+    else:
+        print(report)
+    return 0
+
+
+# ---------------------------------------------------------------- C2
+
+def shelly_set(plug, turn):
+    mode, _, host = plug.partition("http://")
+    url = (host if mode else plug).rstrip("/") + "/relay/0?turn=" + ("on" if turn else "off")
+    if not url.startswith("http"):
+        url = "http://" + url
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            r.read()
+        return True
+    except Exception:
+        return False
+
+
+def cmd_c2(args):
+    dev = Device(args.base)
+    lines = ["# C2 Stromausfall-Automat", "",
+             "Basis: %s, Shelly: %s, Durchgänge: %d" % (args.base, args.shelly, args.turns),
+             "Datum: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), "",
+             "| Durchgang | Wartung | Änderung | Ergebnis | Anmerkung |", "|---:|---|---|---|---|"]
+    s = wait_ready(dev, 60)
+    if not s:
+        print("device not reachable", file=sys.stderr)
+        return 2
+    st, v = dev.get_json("/api/v1/vendor")
+    st, f = dev.post_json("/api/v1/filament", {"name": "Power Test", "material": "PLA",
+                                              "density": 1.24, "diameter": 1.75, "color_hex": "000000"})
+    fid = f.get("id") if isinstance(f, dict) else None
+    st, sp = dev.post_json("/api/v1/spool", {"filament_id": fid, "initial_weight": 1000,
+                                             "remaining_weight": 1000, "spool_weight": 200})
+    sid = sp.get("id") if isinstance(sp, dict) else None
+    if not sid:
+        print("could not create test spool", file=sys.stderr)
+        return 2
+    rnd = random.Random(42)
+    ok_rounds = 0
+    for n in range(1, args.turns + 1):
+        shelly_set(args.shelly, True)
+        if not wait_ready(dev, args.ready_timeout):
+            lines.append("| %d | nein | - | rot | nicht bereit |" % n)
+            continue
+        value = rnd.randint(0, 1000)
+        st, _ = dev.request("PATCH", "/api/v1/spool/%d" % sid,
+                            json.dumps({"remaining_weight": value}).encode(),
+                            {"Content-Type": "text/plain"})
+        confirmed = (st == 200)
+        note = ""
+        if args.abort_writing and (n % 10 == 0):
+            dev.post("/api/local/test/state")
+            wait_until(lambda: (dev.status() or {}).get("writing"), 2.0, 0.02)
+            note = "Abbruch beim Standschreiben"
+        time.sleep(rnd.uniform(0.2, 3.0))
+        shelly_set(args.shelly, False)
+        time.sleep(5.0)
+        shelly_set(args.shelly, True)
+        s2 = wait_ready(dev, args.ready_timeout)
+        if not s2:
+            lines.append("| %d | nein | %s | rot | nicht bereit nach Neustart |" % (n, value))
+            continue
+        st, got = dev.get_json("/api/v1/spool/%d" % sid)
+        gv = got.get("remaining_weight") if isinstance(got, dict) else None
+        okay = (not confirmed) or (gv is not None and abs(float(gv) - value) <= 0.5)
+        if not okay:
+            note += " anderer Wert %s" % gv
+        card_ok = not s2.get("card_failed")
+        if not card_ok:
+            note += " card_failed"
+        res = "grün" if (okay and card_ok) else "rot"
+        if res == "grün":
+            ok_rounds += 1
+        lines.append("| %d | ja | %s | %s | %s |" % (n, value, res, note.strip()))
+    lines += ["", "Ergebnis: %d von %d Durchgängen grün." % (ok_rounds, args.turns), ""]
+    report = "\n".join(lines)
+    if args.out:
+        open(args.out, "w", encoding="utf-8").write(report + "\n")
+    else:
+        print(report)
+    return 0 if ok_rounds == args.turns else 1
+
+
+# ---------------------------------------------------------------- C3
+
+C3_EXPECT = {"LS-04": 500, "LS-05": 500, "LS-06": 503, "LS-11": 422, "LS-18": 422, "LS-20": 503}
+
+
+def cmd_c3(args):
+    dev = Device(args.base)
+    lines = ["# C3 Fehler erzwingen", "",
+             "Basis: %s" % args.base, "Datum: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), "",
+             "| Code | HTTP erwartet | HTTP bekommen | Code in Antwort | Protokolleintrag | Ergebnis |",
+             "|---|---:|---:|---|---|---|"]
+    all_ok = True
+    for code, want in C3_EXPECT.items():
+        st, body = dev.post("/api/local/test/fault", "code=" + code)
+        try:
+            j = json.loads(body.decode("utf-8"))
+        except Exception:
+            j = {}
+        got_code = j.get("code") == code
+        st_log, log = dev.request("GET", "/api/log?src=int")
+        text = log.decode("utf-8", "replace") if st_log == 200 else ""
+        logged = ("LS E %s forced" % code) in text
+        okay = (st == want and got_code and logged)
+        all_ok = all_ok and okay
+        lines.append("| %s | %d | %d | %s | %s | %s |" % (
+            code, want, st, "ja" if got_code else "nein", "ja" if logged else "nein",
+            "grün" if okay else "rot"))
+    lines += ["", "Hinweis: Die Fälle werden über die Testroute ausgelöst (Code, HTTP-Status, Logzeile); "
+              "die echte Störung am Kartenbus (LS-04/05/06) bleibt dem Gerätetest.", ""]
+    report = "\n".join(lines)
+    if args.out:
+        open(args.out, "w", encoding="utf-8").write(report + "\n")
+    else:
+        print(report)
+    return 0 if all_ok else 1
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    c1 = sub.add_parser("c1")
+    c1.add_argument("--base", default="http://spoolmanscale.local")
+    c1.add_argument("--out")
+    c2 = sub.add_parser("c2")
+    c2.add_argument("--base", default="http://spoolmanscale.local")
+    c2.add_argument("--shelly", required=True, help="host or URL of the Shelly plug")
+    c2.add_argument("--turns", type=int, default=200)
+    c2.add_argument("--ready-timeout", type=float, default=60.0)
+    c2.add_argument("--abort-writing", action="store_true")
+    c2.add_argument("--out")
+    c3 = sub.add_parser("c3")
+    c3.add_argument("--base", default="http://spoolmanscale.local")
+    c3.add_argument("--out")
+    args = ap.parse_args()
+    if args.cmd == "c1":
+        return cmd_c1(args)
+    if args.cmd == "c2":
+        return cmd_c2(args)
+    if args.cmd == "c3":
+        return cmd_c3(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

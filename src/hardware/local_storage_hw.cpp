@@ -620,6 +620,20 @@ void localStorageTick() {
     s_pending = 0;
     if (!doSetup()) logSD("LS E storage setup failed");
   }
+  if (s_pending == 3) {
+    s_pending = 0;
+    // Test build: a brand new inventory even when the card already carries one.
+    if (allocStorage() && initIo()) {
+      const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+      const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+      s_inited = (st == LS_OK);
+      s_cat_scanned = false;
+      if (s_inited) prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
+      s_import_old = nullptr;
+      s_hist_count = 0;
+      s_hist_head = 0;
+    }
+  }
   if (s_pending == 2) {
     s_pending = 0;
     if (s_inited && s_dev && s_lock) {
@@ -679,6 +693,10 @@ LsStatus localStorageAppendEntry(const uint8_t* entry, size_t len) {
 
 bool localStorageTestRequestSetup() {
   if (s_pending == 0) s_pending = 1;
+  return true;
+}
+bool localStorageTestRequestNew() {
+  if (s_pending == 0) s_pending = 3;
   return true;
 }
 
@@ -951,10 +969,27 @@ size_t localStorageTestJson(char* out, size_t n) {
   const int phase = (int)s_dev->wr_phase;
   const int failed = (int)s_dev->card_failed;
   xSemaphoreGive(s_lock);
+  int32_t active = -1;
+  uint32_t hist = 0;
+  if (s_inited && s_dev) {
+    active = 0;
+    for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+      LsSpoolRec sp;
+      if (lsStoreGetSpool(s_dev->store, (int)i, sp) == LS_OK && !sp.archived) active++;
+    }
+    hist = s_dev->hist_used;
+  }
   return (size_t)snprintf(out, n,
     "{\"inited\":true,\"loading\":%s,\"writing\":%s,\"msg\":\"%s\",\"boot\":%d,"
-    "\"phase\":%d,\"seq\":%u,\"stand_seq\":%u,\"dirty\":%s,\"card_failed\":%d}",
+    "\"phase\":%d,\"seq\":%u,\"stand_seq\":%u,\"dirty\":%s,\"card_failed\":%d,"
+    "\"active\":%d,\"hist_used\":%u,\"uptime_ms\":%u,\"heap_free\":%u,"
+    "\"heap_min\":%u,\"psram_free\":%u,\"psram_size\":%u,\"importing\":%s}",
     loading ? "true" : "false", writing ? "true" : "false",
     writing ? "schreibe Stand" : "", boot, phase, (unsigned)seq, (unsigned)stand,
-    dirty ? "true" : "false", failed);
+    dirty ? "true" : "false", failed, (int)active, (unsigned)hist,
+    (unsigned)millis(), (unsigned)esp_get_free_heap_size(),
+    (unsigned)esp_get_minimum_free_heap_size(),
+    (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+    (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
+    (s_dev && s_dev->import_store) ? "true" : "false");
 }
