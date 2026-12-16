@@ -12,6 +12,26 @@
 // the storage is actually set up (test build route now, profile BP_LOCAL
 // with P3). The loop calls localStorageTick() once per pass.
 
+// State of activating the local inventory (P3 setup flow).
+enum LocalStorageState : uint8_t {
+  LS_ACT_IDLE = 0,     // not asked yet
+  LS_ACT_DONE,         // loaded and ready
+  LS_ACT_NO_CARD,      // LS-01: no microSD card
+  LS_ACT_FOUND,        // card carries an inventory, waiting for adopt yes/no
+  LS_ACT_ERROR,        // boot/setup failed (see localStorageLastBoot())
+};
+LocalStorageState localStorageState();
+uint32_t localStorageFoundCount();
+int localStorageLastBoot();
+bool localStorageCardReady();
+// Asks the loop to set the inventory up (new card) or load it (own card);
+// when the card carries another inventory it stops at LS_ACT_FOUND.
+void localStorageRequestActivate();
+// Answer to LS_ACT_FOUND: true adopts the card's inventory as this scale's.
+void localStorageAdopt(bool yes);
+// Forgets the kept inventory id (used when the card is replaced).
+void localStorageForgetId();
+
 bool localStorageReady();
 void localStorageTick();
 bool localStorageSleepReady();

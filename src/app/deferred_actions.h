@@ -48,6 +48,12 @@ extern bool tare_mark_sync_pending;
 extern bool lu_caption_pending;
 extern bool show_lastused_pending;
 extern bool show_backend_pending;
+// Local inventory setup pages (ui/local_inventory_screen.cpp).
+extern bool show_local_pending;
+extern bool local_begin_pending;
+extern bool local_start_pending;
+extern bool local_adopt_pending;
+extern int8_t local_adopt_answer;
 extern bool show_online_pending;
 
 // Set by the web route, consumed in appLoop(). Not applied in the handler

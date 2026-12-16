@@ -2286,6 +2286,18 @@ enum StringID {
   STR_W_BAT_RATE_NOTE,        // Web status battery: MAX17048 measures no current
   STR_W_C_STORAGE,            // Web status: card with SD card, flash layout and crash dump
   STR_LIST_SHOWN_OF,          // Link/copy list hint: %d rows shown of %d matching spools
+  STR_BACKEND_LOCAL,  // Local inventory profile name and button
+  STR_BACKEND_ROW_NOSERVER,  // Backend choice: caption of the no-server row
+  STR_LOCAL_INFO_1,  // Local inventory info page: limit line
+  STR_LOCAL_INFO_2,  // Local inventory info page: no printer usage line
+  STR_LOCAL_INFO_3,  // Local inventory info page: backup line
+  STR_LOCAL_NO_CARD,  // Local inventory: microSD card needed (LS-01)
+  STR_LOCAL_FOUND,  // Local inventory: inventory on the card found, %d spools, adopt?
+  STR_LOCAL_LOG_HINT,  // Local inventory: SD log switched to internal
+  STR_LOCAL_LOG_LOCKED,  // Local inventory: action not possible while active (LS-15)
+  STR_LOCAL_BACKUP_REMIND,  // Local inventory: backup reminder on the display
+  STR_LOCAL_CARD_BAD,  // Local inventory: card not readable (LS-03)
+  STR_LOCAL_CARD_MISSING,  // Local inventory: card missing at boot (LS-02)
   STR_COUNT
 };
 

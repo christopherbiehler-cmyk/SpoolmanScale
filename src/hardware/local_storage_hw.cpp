@@ -18,6 +18,7 @@
 #include "services/data_layout.h"
 #include "services/local_spoolman.h"
 #include "services/local_store_internal.h"
+#include "services/prefs_store.h"
 #include "web/web_access.h"
 
 static const esp_partition_t* s_part = nullptr;
@@ -29,6 +30,12 @@ static SemaphoreHandle_t s_lock = nullptr;
 static volatile bool s_inited = false;
 static volatile uint8_t s_pending = 0;  // 0 none, 1 setup, 2 state write
 static volatile bool s_test_calm = false;
+static volatile LocalStorageState s_act_state = LS_ACT_IDLE;
+static volatile uint8_t s_act_req = 0;  // 0 none, 1 activate, 2 adopt yes, 3 adopt no
+static volatile uint32_t s_found_count = 0;
+static int s_last_boot = 0;
+static char s_card_id[LS_INV_ID_CHARS + 1u] = "";
+#define LS_NVS_INV_ID "ls_inv_id"
 
 // ---- esp_partition callbacks over the 64 KB journal region ----
 
@@ -159,6 +166,60 @@ static void readCardInventoryId(char* out, size_t n) {
   (void)n;
 }
 
+// Reads the spool count hint from info.json on the card (0 when unreadable).
+static uint32_t readCardCount() {
+  uint8_t buf[LS_INFO_FILE_BYTES];
+  if (!s_io.file_exists(s_io.ctx, LS_PATH_INFO)) return 0;
+  if (!s_io.file_read(s_io.ctx, LS_PATH_INFO, 0, buf, sizeof(buf))) return 0;
+  buf[sizeof(buf) - 1] = '\0';
+  const char* p = strstr((const char*)buf, "\"spools\":");
+  if (!p) return 0;
+  return (uint32_t)strtoul(p + 9, nullptr, 10);
+}
+
+static LocalStorageState mapBootStatus(LsStatus st) {
+  if (st == LS_OK) return LS_ACT_DONE;
+  if (st == LS_ERR_NO_CARD) return LS_ACT_NO_CARD;
+  return LS_ACT_ERROR;
+}
+
+// Boots the card's inventory under the id kept in NVS (or, when adopting,
+// under the id found on the card).
+static LocalStorageState bootOwned(const char* id) {
+  LsBootCfg cfg = { id, (uint32_t)millis() };
+  const LsStatus st = lsStorageBoot(&s_io, s_store, s_arch, cfg, s_dev);
+  s_last_boot = (int)st;
+  s_inited = (st == LS_OK);
+  return mapBootStatus(st);
+}
+
+// The activation step, run from the loop (tick), never from an event handler.
+static void runActivate() {
+  if (!sd_available) { s_act_state = LS_ACT_NO_CARD; return; }
+  if (s_inited && s_dev) { s_act_state = LS_ACT_DONE; return; }
+  if (!allocStorage() || !initIo()) { s_act_state = LS_ACT_ERROR; s_last_boot = (int)LS_ERR_BAD_ARG; return; }
+  if (esp_reset_reason() == ESP_RST_BROWNOUT) logSD("LS W reset_reason=brownout");
+  s_card_id[0] = '\0';
+  if (lsStorageCardHasInventory(&s_io)) {
+    readCardInventoryId(s_card_id, sizeof(s_card_id));
+    const String kept = prefsGetString(LS_NVS_INV_ID, "");
+    if (kept.length() == LS_INV_ID_CHARS && s_card_id[0] && kept == s_card_id) {
+      s_act_state = bootOwned(s_card_id);
+      return;
+    }
+    s_found_count = readCardCount();
+    s_act_state = LS_ACT_FOUND;
+    return;
+  }
+  const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+  const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+  s_last_boot = (int)st;
+  if (st != LS_OK) { s_inited = false; s_act_state = mapBootStatus(st); return; }
+  s_inited = true;
+  prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
+  s_act_state = LS_ACT_DONE;
+}
+
 static bool doSetup() {
   if (s_inited && s_dev) return true;
   if (!allocStorage()) return false;
@@ -181,8 +242,32 @@ static bool doSetup() {
 }
 
 bool localStorageReady() { return s_inited; }
+LocalStorageState localStorageState() { return s_act_state; }
+uint32_t localStorageFoundCount() { return s_found_count; }
+int localStorageLastBoot() { return s_last_boot; }
+bool localStorageCardReady() { return sd_available; }
+void localStorageRequestActivate() {
+  s_act_state = LS_ACT_IDLE;
+  s_act_req = 1;
+}
+void localStorageAdopt(bool yes) { s_act_req = yes ? 2 : 3; }
+void localStorageForgetId() { prefsRemoveKey(LS_NVS_INV_ID); }
 
 void localStorageTick() {
+  if (s_act_req) {
+    const uint8_t req = s_act_req;
+    s_act_req = 0;
+    if (req == 1) {
+      runActivate();
+    } else if (req == 2 || req == 3) {
+      if (req == 2 && s_card_id[0]) {
+        prefsPutString(LS_NVS_INV_ID, s_card_id);
+        s_act_state = bootOwned(s_card_id);
+      } else {
+        s_act_state = LS_ACT_IDLE;
+      }
+    }
+  }
   if (s_pending == 1) {
     s_pending = 0;
     if (!doSetup()) logSD("LS E storage setup failed");

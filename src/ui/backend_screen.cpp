@@ -64,34 +64,39 @@ static void applyPendingModeChange() {
 #define BK_MARK_GAP         6
 // The settings page: the rows, the address, one line of credentials, the pair
 // of buttons.
-#define BK_SEG_H           48
-#define BK_ROW1_Y          52
-#define BK_ROW2_Y         106
+#define BK_SEG_H           44
+#define BK_ROW1_Y          42
+#define BK_ROW2_Y          90
+#define BK_ROW3_Y         138
 #define BK_ROW_NOTE_W     130   // the online row's caption, in its empty third column
 #define BK_ROW_NOTE_GAP    17   // 8 px further in than that column starts
+#define BK_LOCAL_NOTE_W   240   // "Ohne Server" beside the single button of its row
+#define BK_LOCAL_NOTE_GAP  12
 #define BK_NAV_X           16
-#define BK_NAV_Y          164
+#define BK_NAV_Y          190
 #define BK_NAV_W          448
-#define BK_NAV_H           52
-#define BK_CRED_Y         225
+#define BK_NAV_H           46
+#define BK_CRED_Y         244
 #define BK_CRED_X1         24
 #define BK_CRED_X2        250
 #define BK_CRED_GAP         6
 #define BK_BTN_W          216
-#define BK_BTN_H           44
+#define BK_BTN_H           42
 #define BK_BTN_X1          16
 #define BK_BTN_X2         248
-#define BK_BTN_Y          256
+#define BK_BTN_Y          264
 #define BK_SPOOLMAN_OPTS_X 132   // centred: Spoolman has no browser button beside it
-#define BK_SPOOLMAN_OPTS_Y 232   // 16 px under the address, nothing in between
+#define BK_SPOOLMAN_OPTS_Y 264
 #define BK_ONLINE_VALUE_W 400
-// The setup step: taller buttons, each row under its caption, above the bar.
-#define BK_TILE_H          60
+// The setup step: three rows with their captions, above the bar.
+#define BK_TILE_H          46
 #define BK_CAP_X           14
-#define BK_SETUP_CAP1_Y    52
-#define BK_SETUP_ROW1_Y    70
-#define BK_SETUP_CAP2_Y   142
-#define BK_SETUP_ROW2_Y   160
+#define BK_SETUP_CAP1_Y    42
+#define BK_SETUP_ROW1_Y    60
+#define BK_SETUP_CAP2_Y   110
+#define BK_SETUP_ROW2_Y   128
+#define BK_SETUP_CAP3_Y   178
+#define BK_SETUP_ROW3_Y   196
 
 // Full width row that opens another screen: title on top, a value line under
 // it and an arrow on the right. Shared by the address row and the online
@@ -299,6 +304,21 @@ static void onInternetButton(lv_event_t *e) {
   show_online_pending = true;
 }
 
+// The "Ohne Server" row: the local inventory, on the scale itself.
+static void onLocalInventoryButton(lv_event_t *e) {
+  if (!setup_active && backendProfileIsLocal()) return;   // already active
+  logSD("BTN: Backend -> Auf der Waage");
+  local_begin_pending = true;
+}
+
+static lv_obj_t *addLocalInventoryButton(lv_obj_t *scr, int y, int h) {
+  const ChoiceButton c = { 0, y, h, BACKEND_MARK_NONE, T(STR_BACKEND_LOCAL), 0,
+                           backendProfileIsLocal() };
+  lv_obj_t *b = addChoiceButton(scr, c);
+  lv_obj_add_event_cb(b, onLocalInventoryButton, LV_EVENT_CLICKED, NULL);
+  return b;
+}
+
 // The first row: the backends on the user's own network.
 static void addLocalButtons(lv_obj_t *scr, int y, int h) {
   const bool online = backendProfileIsOnline();
@@ -365,6 +385,8 @@ static void buildBackendSetupStep(lv_obj_t *scr, const char *title) {
   addLocalButtons(scr, BK_SETUP_ROW1_Y, BK_TILE_H);
   lv_obj_set_pos(addCaption(scr, STR_BACKEND_ROW_ONLINE), BK_CAP_X, BK_SETUP_CAP2_Y);
   addOnlineButtons(scr, BK_SETUP_ROW2_Y, BK_TILE_H);
+  lv_obj_set_pos(addCaption(scr, STR_BACKEND_ROW_NOSERVER), BK_CAP_X, BK_SETUP_CAP3_Y);
+  addLocalInventoryButton(scr, BK_SETUP_ROW3_Y, BK_TILE_H);
 
   SetupBar bar = setupActionBar(scr, nullptr, nullptr, T(STR_SETUP_NO_SERVER), [](lv_event_t *e) {
     logSD("BTN: Backend setup -> Docs");
@@ -382,6 +404,11 @@ static void addBackendRows(lv_obj_t *scr) {
   lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
   lv_obj_set_width(note, BK_ROW_NOTE_W);
   lv_obj_align_to(note, last, LV_ALIGN_OUT_RIGHT_MID, BK_ROW_NOTE_GAP, 0);
+  lv_obj_t *local = addLocalInventoryButton(scr, BK_ROW3_Y, BK_SEG_H);
+  lv_obj_t *lnote = addCaption(scr, STR_BACKEND_ROW_NOSERVER);
+  lv_label_set_long_mode(lnote, LV_LABEL_LONG_DOT);
+  lv_obj_set_width(lnote, BK_LOCAL_NOTE_W);
+  lv_obj_align_to(lnote, local, LV_ALIGN_OUT_RIGHT_MID, BK_LOCAL_NOTE_GAP, 0);
 }
 
 // What an online service shows instead of the address: which one and where,

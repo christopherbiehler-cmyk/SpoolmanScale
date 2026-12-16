@@ -3,6 +3,7 @@
 #include "services/loop_task.h"
 #include "app/app_state.h"
 #include "services/backend.h"
+#include "services/backend_profiles.h"
 #include "services/breadcrumb.h"
 #include "services/prefs_store.h"
 
@@ -590,7 +591,11 @@ static void loadLogSettings() {
 // stored wish stays untouched so the card coming back restores it by itself.
 static void applyEffectiveDest() {
   LogDest want = s_dest;
-  if (want == LOG_DEST_SD && !sd_available) {
+  // While the local inventory is active the SD card is the inventory's: the
+  // log rests in the internal ring (LS-15, 3.5).
+  if (want == LOG_DEST_SD && backendProfileIsLocal()) {
+    want = flashLogAvailable() ? LOG_DEST_INTERNAL : LOG_DEST_OFF;
+  } else if (want == LOG_DEST_SD && !sd_available) {
     want = flashLogAvailable() ? LOG_DEST_INTERNAL : LOG_DEST_OFF;
   } else if (want == LOG_DEST_INTERNAL && !flashLogAvailable()) {
     want = sd_available ? LOG_DEST_SD : LOG_DEST_OFF;
@@ -636,6 +641,10 @@ LogDest  logDestEffective() { return s_dest_eff; }
 LogLevel logLevel()         { return s_lvl; }
 
 bool logDestSet(LogDest d) {
+  if (d == LOG_DEST_SD && backendProfileIsLocal()) {
+    logSD("Log: SD card is blocked while the local inventory is active (LS-15)");
+    return false;
+  }
   if (d == s_dest) return true;
   if (!prefsPutUChar(LOG_DEST_PREF_KEY, (uint8_t)d)) return false;
   // Kept in step so a device put back on an older firmware still knows that

@@ -75,6 +75,7 @@ const BackendProfileKeys& backendProfileKeys(uint8_t id) {
 
 uint8_t backendProfileId()       { return s_profile; }
 bool    backendProfileIsOnline() { return s_profile == BP_OTHER || s_profile == BP_SPOOLY; }
+bool    backendProfileIsLocal()  { return s_profile == BP_LOCAL; }
 
 bool backendProfileIsPartner(uint8_t id) {
   const BackendProfile &p = backendProfile(id);
@@ -86,6 +87,7 @@ bool backendProfileIsPartner(uint8_t id) {
 }
 
 const char* backendProfileNameOf(uint8_t id) {
+  if (id == BP_LOCAL) return T(STR_BACKEND_LOCAL);
   const BackendProfile& p = backendProfile(id);
   if (p.name) return p.name;
   return s_other_name[0] ? s_other_name : T(STR_ONLINE_OTHER);
@@ -101,11 +103,15 @@ const char* backendProfileBadge() {
 bool backendProfileFixedTags() { return backendProfile(s_profile).fixed_tags; }
 
 const char* backendProfileHeaderName() {
+  static char name[24];
+  if (s_profile == BP_LOCAL) {
+    snprintf(name, sizeof(name), "%s", T(STR_BACKEND_LOCAL));
+    return name;
+  }
   const BackendProfile& p = backendProfile(s_profile);
   if (!p.fixed_url[0] || !p.name) return nullptr;
   char host[64];
   backendProfileShortHost(p.fixed_url, host, sizeof(host));
-  static char name[24];
   snprintf(name, sizeof(name), "%s%s", p.name, strncasecmp(host, "dev.", 4) == 0 ? " Dev" : "");
   return name;
 }

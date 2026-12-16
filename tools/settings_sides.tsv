@@ -100,6 +100,10 @@ lbl_ver	both	ui/print_sheet.cpp:labelLayoutSave	web/pages/page_label.cpp:labelLa
 lblf_fields	both	ui/print_sheet.cpp:labelLayoutSave	web/pages/page_label.cpp:labelLayoutSave
 lblf_idshare	both	ui/print_sheet.cpp:labelLayoutSave	web/pages/page_label.cpp:labelLayoutSave
 lblf_opts	both	ui/print_sheet.cpp:labelLayoutSave	web/pages/page_label.cpp:labelLayoutSave
+ls_backup	internal	-	-	the local inventory's last browser backup (epoch seconds)
+ls_created	internal	-	-	when the local inventory was first set up (epoch seconds)
+ls_inv_id	internal	-	-	the inventory id kept in NVS for the microSD card
+ls_remind	internal	-	-	when the backup reminder was last shown (epoch seconds)
 lblf_preset	both	ui/print_sheet.cpp:labelLayoutSave	web/pages/page_label.cpp:labelLayoutSave
 lblf_ver	both	ui/print_sheet.cpp:labelLayoutSave	web/pages/page_label.cpp:labelLayoutSave
 list_limit	web	-	web/pages/page_config.cpp:/api/listlimit	follows with section Spools & scale

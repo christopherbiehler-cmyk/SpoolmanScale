@@ -54,6 +54,8 @@ static bool setupHasCredentialStep() {
 // A partner's tile leads straight on to its key: its address is built in, so
 // neither the server step nor the online page comes in between.
 static bool setupHasAddressStep() {
+  // The local inventory has no address to enter: its storage is on the card.
+  if (backendProfileIsLocal()) return false;
   return !(backendProfileIsOnline() && backendProfileIsPartner(backendProfileId()));
 }
 
@@ -86,6 +88,7 @@ int setupStepNumber(SetupStep step) {
 }
 
 SetupStep setupStepAfterBackend() {
+  if (backendProfileIsLocal()) return SETUP_STEP_SCALE;
   if (!backendProfileIsOnline()) return SETUP_STEP_SERVER;
   return setupHasAddressStep() ? SETUP_STEP_ONLINE : SETUP_STEP_CREDENTIALS;
 }

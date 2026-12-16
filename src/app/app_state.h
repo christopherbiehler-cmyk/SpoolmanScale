@@ -76,6 +76,7 @@ extern lv_obj_t *scr_wifi_setup;
 extern lv_obj_t *scr_factor;
 extern lv_obj_t *scr_lastused;
 extern lv_obj_t *scr_connection;
+extern lv_obj_t *scr_local;
 extern lv_obj_t *scr_wifi_menu;
 extern lv_obj_t *scr_bluetooth;
 extern lv_obj_t *scr_ble_devices;

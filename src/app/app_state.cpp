@@ -60,6 +60,7 @@ lv_obj_t *scr_factor     = nullptr;
 lv_obj_t *scr_lastused   = nullptr;
 
 lv_obj_t *scr_connection = nullptr;
+lv_obj_t *scr_local      = nullptr;
 lv_obj_t *scr_wifi_menu  = nullptr;
 lv_obj_t *scr_bluetooth  = nullptr;
 lv_obj_t *scr_ble_devices = nullptr;

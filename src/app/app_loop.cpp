@@ -1,6 +1,7 @@
 #include "app_loop.h"
 
 #include <Arduino.h>
+#include <time.h>
 #include <WiFi.h>
 #include <Wire.h>
 #include <lvgl.h>
@@ -43,6 +44,9 @@
 #include "ui/reboot_popup.h"
 #include "ui/settings_refresh.h"
 #include "ui/info_popup.h"
+#include "ui/ui_common.h"
+#include "ui/local_inventory_screen.h"
+#include "services/local_backup_rules.h"
 #include "ui/nfc_reset_popup.h"
 #include "services/auto_weight_state.h"
 #include "services/location_state.h"
@@ -180,6 +184,13 @@ constexpr unsigned long LOC_DEBOUNCE_FAST_MS = 500;
 // not at the point where the tag counts as removed: by then the spool may
 // already be off the scale and the reference would have followed it down.
 float apploop::loc_weight_ref   = 0.0f;
+static bool s_local_wait = false;
+static bool s_local_log_hint = false;
+static LocalStorageState s_local_seen = LS_ACT_IDLE;
+static uint32_t s_backup_check_ms = 0;
+static bool s_local_boot_checked = false;
+static bool s_local_boot_flow = false;
+
 static bool  loc_weight_valid = false;
 
 // Set on the first sample of a new tag presence, cleared when the tag is
@@ -1009,11 +1020,106 @@ void appLoop() {
     server_access_change_pending = false;
     backendApplyAccessChange();
   }
+  // ---- local inventory setup (P3) ---------------------------------------
+  if (!s_local_boot_checked) {
+    s_local_boot_checked = true;
+    if (backendProfileIsLocal() && !localStorageReady()) {
+      localStorageRequestActivate();
+      s_local_boot_flow = true;
+      s_local_wait = true;
+    }
+  }
+  if (local_begin_pending) {
+    local_begin_pending = false;
+    if (!localStorageCardReady()) showLocalMessageScreen(STR_LOCAL_NO_CARD);
+    else                          showLocalInfoScreen();
+  }
+  if (local_start_pending) {
+    local_start_pending = false;
+    localStorageRequestActivate();
+    showLocalWaitScreen();
+    s_local_wait = true;
+  }
+  if (local_adopt_pending) {
+    local_adopt_pending = false;
+    const bool yes = local_adopt_answer == 1;
+    localStorageAdopt(yes);
+    if (yes) { showLocalWaitScreen(); s_local_wait = true; }
+    else     { s_local_wait = false; show_backend_pending = true; }
+  }
+  {
+    const LocalStorageState st = localStorageState();
+    if (st != s_local_seen) {
+      s_local_seen = st;
+      if (st == LS_ACT_DONE) {
+        if (!backendProfileIsLocal()) {
+          backendApplyProfile(BP_LOCAL);
+          if (logDestStored() == LOG_DEST_SD) {
+            logDestSet(LOG_DEST_INTERNAL);
+            s_local_log_hint = true;
+          }
+          logSD("Local inventory: active");
+          {
+            const time_t now_t = time(nullptr);
+            if (now_t > 1000000000 && prefsGetUInt("ls_created", 0) == 0)
+              prefsPutUInt("ls_created", (uint32_t)now_t);
+          }
+          if (setup_active) {
+            if (scr_local) lv_obj_add_flag(scr_local, LV_OBJ_FLAG_HIDDEN);
+            cal_reminder_pending = true;
+          } else {
+            show_backend_pending = true;
+          }
+        }
+        s_local_wait = false;
+      } else if (s_local_wait && st == LS_ACT_NO_CARD) {
+        s_local_wait = false;
+        showLocalMessageScreen(s_local_boot_flow ? STR_LOCAL_CARD_MISSING : STR_LOCAL_NO_CARD);
+        s_local_boot_flow = false;
+      } else if (s_local_wait && st == LS_ACT_FOUND) {
+        s_local_wait = false;
+        showLocalFoundScreen(localStorageFoundCount());
+      } else if (s_local_wait && st == LS_ACT_ERROR) {
+        s_local_wait = false;
+        showLocalMessageScreen(STR_LOCAL_CARD_BAD);
+      }
+    }
+  }
+  if (show_local_pending) {
+    show_local_pending = false;
+    buildLocalScreen();
+    hideAllOverlays();
+    lv_obj_clear_flag(scr_local, LV_OBJ_FLAG_HIDDEN);
+  }
+  // Backup reminder on the display (N-19): at most once a month, never while
+  // weighing, only on the idle scale.
+  if (!setup_active && backendProfileIsLocal() && !tag_present &&
+      scale_weight_g < 1.0f && !uiModalWaiting() && displayQuietFor(30000u) &&
+      (uint32_t)(millis() - s_backup_check_ms) >= 60000u) {
+    s_backup_check_ms = millis();
+    const time_t now_t = time(nullptr);
+    if (now_t > 1000000000) {
+      const uint32_t now = (uint32_t)now_t;
+      uint32_t created = prefsGetUInt("ls_created", 0);
+      if (created == 0) { prefsPutUInt("ls_created", now); created = now; }
+      const uint32_t backup = prefsGetUInt("ls_backup", 0);
+      const uint32_t remind = prefsGetUInt("ls_remind", 0);
+      if (localBackupRemindDue(now, created, backup, remind)) {
+        prefsPutUInt("ls_remind", now);
+        logSD("Local inventory: backup reminder shown");
+        showInfoPopup(STR_BACKEND_LOCAL, STR_LOCAL_BACKUP_REMIND, INFO_WARN);
+      }
+    }
+  }
   if (show_backend_pending) {
     show_backend_pending = false;
     buildBackendScreen();          // releases the previous instance itself
     hideAllOverlays();
     lv_obj_clear_flag(scr_backend, LV_OBJ_FLAG_HIDDEN);
+    if (s_local_log_hint) {
+      s_local_log_hint = false;
+      showInfoPopup(STR_BACKEND_LOCAL, STR_LOCAL_LOG_HINT, INFO_PLAIN);
+    }
   }
   if (show_online_pending) {
     show_online_pending = false;

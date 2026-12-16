@@ -10,6 +10,7 @@
 #include "app/render_bench.h"
 #include "hardware/sd_logger.h"
 #include "hardware/flash_log.h"
+#include "services/backend_profiles.h"
 #include "web/web_access.h"
 #include "web/pages/page_logs_session.h"
 #include "web/web_net_probe.h"
@@ -140,6 +141,7 @@ static String body() {
   h += F(",intname:"); h += jsStr(T(STR_W_LOG_INTERNAL));
   h += F(",linesof:"); h += jsStr(T(STR_W_LOG_LINES_OF));
   h += F(",intnone:"); h += jsStr(T(STR_W_LOG_INT_NONE));
+  h += F(",local:");   h += jsStr(T(STR_LOCAL_LOG_LOCKED));
   h += F("};"
          "function kb(n){return n>=1048576?(n/1048576).toFixed(2)+' MB'"
          ":(n/1024).toFixed(0)+' KB';}"
@@ -157,7 +159,7 @@ static String body() {
          "function paint(d){"
          "var dst=document.getElementById('dst');"
          "Array.prototype.forEach.call(dst.options,function(o){var v=+o.value;"
-         "o.disabled=v!==d.dest&&((v===1&&!d.sd)||(v===2&&!d.int_ready));});"
+         "o.disabled=v!==d.dest&&((v===1&&(!d.sd||d.local))||(v===2&&!d.int_ready));});"
          "dst.value=String(d.dest);"
          "document.getElementById('lvl').value=String(d.lvl);lvlSay(d.lvl);"
          "document.getElementById('flt').value=flt;}"
@@ -222,7 +224,7 @@ static String body() {
          // With nothing to delete the whole row goes, not just the button.
          "var n=(flt==='int')?0:fs.length;"
          "document.getElementById('darow').style.display=n?'':'none';"
-         "da.disabled=!n;"
+         "da.disabled=!n||!!d.local;if(d.local)da.title=M.local;"
          // Says what pressing it would free, which is the number someone
          // wants before pressing it rather than after.
          "document.getElementById('dsum').textContent=n"
@@ -233,8 +235,9 @@ static String body() {
          "?'<div class=\"note\"><b>'+M.nosd+'</b><br>'+M.nosdh+'</div>'"
          ":'<div class=\"note\">'+M.empty+'</div>';return;}"
          "c.innerHTML=html;"
-         "c.querySelectorAll('[data-del]').forEach(b=>"
-         "b.onclick=()=>delLog(b.dataset.del));"
+         "c.querySelectorAll('[data-del]').forEach(b=>{"
+         "if(d.local){b.disabled=true;b.title=M.local;}"
+         "else b.onclick=()=>delLog(b.dataset.del);});"
          "c.querySelectorAll('[data-cint]').forEach(b=>b.onclick=clearInt);}"
          // getJson resolves with null instead of rejecting, which is how a
          // closed gate answering 403 as text/plain is handled here.
@@ -286,6 +289,7 @@ static void routes(WebServer &srv) {
     json += sd_available ? "true" : "false";
     json += ",\"dest\":";     json += String((int)logDestStored());
     json += ",\"dest_eff\":"; json += String((int)logDestEffective());
+    json += ",\"local\":";   json += backendProfileIsLocal() ? "true" : "false";
     json += ",\"lvl\":";      json += String((int)logLevel());
     json += ",\"int_ready\":";
     json += flashLogAvailable() ? "true" : "false";
@@ -377,6 +381,7 @@ static void routes(WebServer &srv) {
   // POST /deletelog?file=<name> -> delete a log file
   srv.on("/api/deletelog", HTTP_POST, [&srv]() {
     if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
+    if (backendProfileIsLocal()) { srv.send(409, "text/plain", T(STR_LOCAL_LOG_LOCKED)); return; }
     if (!sd_available) { srv.send(404, "text/plain", "No SD card"); return; }
     if (!srv.hasArg("file")) {
       srv.send(400, "text/plain", "Missing file param");
@@ -412,6 +417,7 @@ static void routes(WebServer &srv) {
       srv.send(200, "application/json", "{\"deleted\":1}");
       return;
     }
+    if (backendProfileIsLocal()) { srv.send(409, "text/plain", T(STR_LOCAL_LOG_LOCKED)); return; }
     if (!sd_available) { srv.send(404, "text/plain", "No SD card"); return; }
 
     // Same walk-and-remove as cleanOldLogs(): close the entry, remove it, then
@@ -513,6 +519,10 @@ static void routes(WebServer &srv) {
     const int d = srv.arg("d").toInt();
     if (d < LOG_DEST_OFF || d > LOG_DEST_INTERNAL) {
       srv.send(400, "application/json", "{\"error\":\"Unknown destination\"}");
+      return;
+    }
+    if (d == LOG_DEST_SD && backendProfileIsLocal()) {
+      srv.send(409, "text/plain", T(STR_LOCAL_LOG_LOCKED));
       return;
     }
     if (!logDestSet((LogDest)d)) {

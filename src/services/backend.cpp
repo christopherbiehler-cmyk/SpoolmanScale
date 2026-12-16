@@ -396,7 +396,8 @@ const char* backendModeName(BackendMode mode) {
 }
 
 const char* backendName() {
-  return backendProfileIsOnline() ? backendProfileName() : backendModeName(s_mode);
+  return (backendProfileIsOnline() || backendProfileIsLocal()) ? backendProfileName()
+                                                              : backendModeName(s_mode);
 }
 
 bool backendAuthInBrowser() {

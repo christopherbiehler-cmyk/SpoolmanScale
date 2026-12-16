@@ -71,6 +71,8 @@ const BackendProfileKeys& backendProfileKeys(uint8_t id);
 // The active profile. Set through backendSetSelection() in backend.h.
 uint8_t backendProfileId();
 bool    backendProfileIsOnline();
+// The local inventory profile on the scale (BP_LOCAL). No server is involved.
+bool    backendProfileIsLocal();
 const char* backendProfileName();    // for BP_OTHER the announced name, else the generic wording
 const char* backendProfileBadge();
 // What the status bar calls the server in place of its address: a service with

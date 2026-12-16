@@ -33,6 +33,7 @@
 #include "web/web_access.h"
 #include "web/web_jobs.h"
 #include "web/pages/page_backend_embed.h"
+#include "web/pages/page_backend_local.h"
 #include "web/pages/page_backend_marks.h"
 #include "web/pages/page_backend_online.h"
 #include "web/pages/page_backend_sets.h"
@@ -116,7 +117,9 @@ static String body() {
   h += T(STR_W_BACKEND_ROW_ONLINE);
   h += F("</p><div class='btabs'>");
   h += backendOnlineTabs();
-  h += F("</div><span class='msg' id='bm-s'></span>"
+  h += F("</div>");
+  h += backendLocalRow();
+  h += F("<span class='msg' id='bm-s'></span>"
          "<p class='note' id='bm-n'>");
   h += backendOnlineNote();
   h += F("</p>");
@@ -530,6 +533,7 @@ static String body() {
          "c.appendChild(m);});}"
          "load();");
   h += backendOnlineScript();
+  h += backendLocalScript();
   h += F("</script>");
   return h;
 }
@@ -600,6 +604,7 @@ static String settingsJson() {
 static void routes(WebServer &srv) {
   backendSetsRoutes(srv);
   backendOnlineRoutes(srv);
+  backendLocalRoutes(srv);
 
   // Switching the backend. Only the intent is recorded: this runs in the loop
   // task, already deep in the WebServer stack, and backendApplyMode() rebuilds

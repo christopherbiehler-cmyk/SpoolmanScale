@@ -127,6 +127,7 @@ static lv_obj_t *buildDoneCard(lv_obj_t *scr) {
   // "spooly.eu", not a cut "https://spool...".
   char host[48];
   if (backendProfileIsOnline()) backendProfileShortHost(backendHost(), host, sizeof(host));
+  else if (backendProfileIsLocal()) host[0] = '\0';
   else                          snprintf(host, sizeof(host), "%s", backendHost());
 
   int y = 0;
