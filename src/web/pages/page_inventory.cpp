@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <WebServer.h>
+#include <SD.h>
 #include <uri/UriBraces.h>
 #include <esp_heap_caps.h>
 #include <stdio.h>
@@ -123,7 +124,15 @@ static String body() {
     h += F("<div class='inrow'><input id='iv-imp-f' type='file' accept='.json' style='display:none'>"
            "<button class='quiet' id='iv-imp' data-ic='up'>");
     h += T(STR_W_INV_IMPORT);
-    h += F("</button><span class='msg' id='iv-im'></span></div>");
+    h += F("</button><span class='msg' id='iv-im'></span></div>"
+           "<div class='inrow' id='iv-slots'><span class='hint'>");
+    h += T(STR_W_INV_SLOTS);
+    h += F(":</span><span class='msg' id='iv-sm'></span></div>"
+           "<div class='inrow'><a class='go' href='/logs'>");
+    h += T(STR_W_NAV_LOGS);
+    h += F("</a><button class='quiet' id='iv-rep'>");
+    h += T(STR_W_INV_REPORT);
+    h += F("</button></div>");
   }
   h += F("</div></div><script>");
   h += webShellJsStrings();
@@ -148,6 +157,9 @@ static String body() {
   h += F(",impAsk:"); h += jsStr(T(STR_W_INV_IMPORT_ASK));
   h += F(",impBad:"); h += jsStr(T(STR_W_INV_IMPORT_BAD));
   h += F(",impOk:");  h += jsStr(T(STR_W_INV_IMPORT_OK));
+  h += F(",slot:");   h += jsStr(T(STR_W_INV_SLOT));
+  h += F(",stand:");  h += jsStr(T(STR_W_INV_STAND));
+  h += F(",copied:"); h += jsStr(T(STR_W_INV_COPIED));
   h += F("};"
          "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
@@ -228,6 +240,7 @@ static String body() {
          "if(IST.catalog_age>=0)st+=' | catalog '+IST.catalog_age+' d';"
          "if(!IST.card)st+=' | no SD';"
          "if(IST.exslot)st+=' | export #'+IST.exslot+(IST.extime?' '+new Date(IST.extime*1000).toLocaleDateString():'');"
+         "if(IST.standts)st+=' | '+IM.stand.replace('%s',new Date(IST.standts*1000).toLocaleString());"
          "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
          "$('iv-st').textContent=st;"
          "if(IV.length)ivDraw();});}"
@@ -270,9 +283,33 @@ static String body() {
          "a.download='spooly-export.json';document.body.appendChild(a);a.click();"
          "a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);}"
          "if($('iv-sp'))$('iv-sp').addEventListener('click',ivSpooly);"
+         "function ivImpText(t){"
+         "let d=null;try{d=JSON.parse(t);}catch(e){}"
+         "if(!d||d.format_version!==1||!Array.isArray(d.vendors)||!Array.isArray(d.filaments)||!Array.isArray(d.spools))"
+         "{flash('iv-im',IM.impBad,true,6000);return;}"
+         "const msg=IM.impAsk.replace('%d',d.vendors.length).replace('%d',d.filaments.length).replace('%d',d.spools.length);"
+         "ask(msg,WS.yes).then(ok=>{if(!ok)return;"
+         "const fd=new FormData();fd.append('file',new Blob([t],{type:'application/json'}),'backup.json');"
+         "return fetch('/api/inventory/import',{method:'POST',body:fd})"
+         ".then(r=>r.json()).catch(()=>null).then(j=>{"
+         "if(j&&j.ok){flash('iv-im',IM.impOk,false,6000);setTimeout(()=>location.reload(),1500);}"
+         "else flash('iv-im',(j&&j.msg)?j.msg:IM.impBad,true,8000);});});}"
+         "function ivSlots(){if(!$('iv-slots'))return;"
+         "getJson('/api/inventory/slots').then(d=>{"
+         "if(!d||!d.slots)return;"
+         "for(const s of d.slots){if(!s.present)continue;"
+         "const b=document.createElement('button');b.className='quiet';b.textContent=IM.slot.replace('%d',s.n);"
+         "b.addEventListener('click',function(){"
+         "flash('iv-im',WS.ok,false);"
+         "fetch('/api/inventory/slot?n='+s.n).then(r=>{if(!r.ok)throw new Error();return r.text();})"
+         ".then(ivImpText).catch(()=>flash('iv-im',IM.impBad,true,6000));});"
+         "$('iv-slots').insertBefore(b,$('iv-slots').lastChild);}});}"
+         "if($('iv-rep'))$('iv-rep').addEventListener('click',function(){"
+         "const rep='SpoolmanScale local inventory report\\n'+JSON.stringify(IST);"
+         "if(navigator.clipboard)navigator.clipboard.writeText(rep).then(()=>flash('iv-im',IM.copied,false,4000));});"
          "const qp=new URLSearchParams(location.search).get('spool');"
          "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';}"
-         "ivLoad();"
+         "ivLoad();ivSlots();"
          "setInterval(()=>{if(!document.hidden)ivLoad();},5000);}");
   h += F("</script>");
   return h;
@@ -667,6 +704,45 @@ static void routes(WebServer& srv) {
     srv.sendContent("");
   });
 
+  srv.on("/api/inventory/slots", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_INVENTORY))) return;
+    String out = F("{\"slots\":[");
+    for (uint32_t s = 1; s <= LS_EXPORT_SLOTS; s++) {
+      char path[64];
+      lsPathExportSlot(s, path, sizeof(path));
+      bool present = false;
+      File f = SD.open(path, "r");
+      if (f) { present = (uint32_t)f.size() == (uint32_t)LS_EXPORT_SLOT_BYTES; f.close(); }
+      if (s > 1) out += ',';
+      out += F("{\"n\":"); out += String((unsigned)s);
+      out += F(",\"present\":"); out += present ? F("true") : F("false"); out += '}';
+    }
+    out += F("]}");
+    srv.send(200, "application/json", out);
+  });
+
+  srv.on("/api/inventory/slot", HTTP_GET, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_INVENTORY))) return;
+    const long n = srv.arg("n").toInt();
+    if (n < 1 || n > (long)LS_EXPORT_SLOTS) { srv.send(400, "text/plain", T(STR_W_ERROR)); return; }
+    char path[64];
+    lsPathExportSlot((uint32_t)n, path, sizeof(path));
+    File f = SD.open(path, "r");
+    if (!f) { srv.send(404, "text/plain", "Not found"); return; }
+    srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    srv.send(200, "application/json", "");
+    char chunk[2048];
+    while (f.available()) {
+      const int r = f.read((uint8_t*)chunk, sizeof(chunk));
+      if (r <= 0) break;
+      srv.sendContent(chunk, (size_t)r);
+    }
+    f.close();
+    srv.sendContent("");
+  });
+
   srv.on("/api/inventory/status", HTTP_GET, [&srv]() {
     if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
     if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
@@ -696,6 +772,7 @@ static void routes(WebServer& srv) {
     out += F(",\"sb\":"); out += String((unsigned)(si.slot_valid[1] ? si.slot_seq[1] : 0));
     out += F(",\"exslot\":"); out += String((unsigned)prefsGetUChar("ls_export_slot", 0));
     out += F(",\"extime\":"); out += String((unsigned)prefsGetUInt("ls_export_time", 0));
+    out += F(",\"standts\":"); out += String((unsigned)prefsGetUInt("ls_stand_ts", 0));
     out += F(",\"buf\":"); out += String((unsigned)si.buffer_pct);
     out += F(",\"errs\":[");
     for (uint8_t k = 0; k < si.error_count; k++) {

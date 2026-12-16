@@ -5165,6 +5165,21 @@ const char* const STRINGS[][3] = {
   { "Spooly-Export",
     "Spooly export",
     "Export Spooly" },  // STR_W_INV_SPOOLY
+  { "Export-Plätze",
+    "Export slots",
+    "Slots export" },  // STR_W_INV_SLOTS
+  { "Platz %d",
+    "Slot %d",
+    "Slot %d" },  // STR_W_INV_SLOT
+  { "Bericht kopieren",
+    "Copy report",
+    "Copier le rapport" },  // STR_W_INV_REPORT
+  { "Bericht kopiert.",
+    "Report copied.",
+    "Rapport copié." },  // STR_W_INV_COPIED
+  { "Stand: %s",
+    "Stand: %s",
+    "État : %s" },  // STR_W_INV_STAND
 };
 
 StringID tagWriteResultString(uint8_t code) {

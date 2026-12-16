@@ -377,6 +377,7 @@ bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
 // ---- daily export slots (P5): export/slot_1 .. slot_7.json ----
 static uint8_t* s_exp_buf = nullptr;
 static uint32_t s_export_tried_ms = 0;
+static uint32_t s_stand_seen_seq = 0;
 static LsStore* s_import_old = nullptr;
 #define HIST_Q_MAX 8u
 static LsHistoryEvent s_hist_q[HIST_Q_MAX];
@@ -646,6 +647,12 @@ void localStorageTick() {
   const bool done = s_dev->wr_phase == LS_WR_IDLE && !s_dev->loading;
   xSemaphoreGive(s_lock);
   if (done && s_test_calm) s_test_calm = false;
+  if (done && s_dev && s_dev->last_stand_seq != s_stand_seen_seq &&
+      s_dev->store && s_dev->store->seq <= s_dev->last_stand_seq) {
+    s_stand_seen_seq = s_dev->last_stand_seq;
+    const time_t tnow = time(nullptr);
+    if (tnow > 1000000000) prefsPutUInt("ls_stand_ts", (uint32_t)tnow);
+  }
   if (s_import_old && s_dev && s_dev->store != s_import_old && s_dev->wr_phase == LS_WR_IDLE) {
     heap_caps_free(s_import_old);
     s_import_old = nullptr;
