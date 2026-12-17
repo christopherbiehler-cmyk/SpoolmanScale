@@ -14,7 +14,9 @@
 #include "hardware/local_storage_hw.h"
 #include "hardware/local_wipe.h"
 #include "hardware/sd_logger.h"
+#include "services/backend.h"
 #include "services/backend_profiles.h"
+#include "services/spoolman_api.h"
 #include "services/local_archive.h"
 #include "services/local_export.h"
 #include "services/local_spoolman_json.h"
@@ -633,25 +635,52 @@ static void routes(WebServer& srv) {
   });
 
   srv.on(UriBraces("/s/{}"), HTTP_GET, [&srv]() {
-    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", "Not found"); return; }
     if (!webRequire(srv, GATE_OPEN, T(STR_W_NAV_INVENTORY))) return;
     const String key = srv.pathArg(0);
     uint32_t id = 0;
-    localInventoryLock();
-    const LsStore* st = localInventoryStore();
-    if (st) {
-      for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
-        LsSpoolRec sp;
-        if (lsStoreGetSpool(st, (int)i, sp) != LS_OK) continue;
-        if (strncmp(sp.ss_key, key.c_str(), LS_KEY_CHARS) == 0) { id = sp.id; break; }
+    if (backendProfileIsLocal()) {
+      localInventoryLock();
+      const LsStore* st = localInventoryStore();
+      if (st) {
+        for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+          LsSpoolRec sp;
+          if (lsStoreGetSpool(st, (int)i, sp) != LS_OK) continue;
+          if (strncmp(sp.ss_key, key.c_str(), LS_KEY_CHARS) == 0) { id = sp.id; break; }
+        }
+      }
+      localInventoryUnlock();
+    } else if (backendMode() == BACKEND_SPOOLMAN) {
+      (void)spoolmanCreateSpoolField(backendBaseUrl(), "ss_key", 4000);
+      JsonDocument doc;
+      const int code = spoolmanFindSpoolByExtraField(backendBaseUrl(), "ss_key", key.c_str(), doc, 8000);
+      if (code == 200) {
+        for (JsonObjectConst sp : doc.as<JsonArrayConst>()) {
+          const char* v = sp["extra"]["ss_key"] | "";
+          char norm[LS_KEY_CHARS + 1] = "";
+          if (v[0] == '"') { snprintf(norm, sizeof(norm), "%.*s", (int)LS_KEY_CHARS, v + 1); }
+          else snprintf(norm, sizeof(norm), "%.*s", (int)LS_KEY_CHARS, v);
+          if (strncmp(norm, key.c_str(), LS_KEY_CHARS) == 0) { id = sp["id"] | 0; break; }
+        }
       }
     }
-    localInventoryUnlock();
     if (!id) { srv.send(404, "text/plain", "Not found"); return; }
-    char loc[48];
-    snprintf(loc, sizeof(loc), "/inventory?spool=%u", (unsigned)id);
-    srv.sendHeader("Location", loc);
-    srv.send(302, "text/plain", "");
+    if (backendProfileIsLocal()) {
+      char loc[48];
+      snprintf(loc, sizeof(loc), "/inventory?spool=%u", (unsigned)id);
+      srv.sendHeader("Location", loc);
+      srv.send(302, "text/plain", "");
+      return;
+    }
+    String html = webShellHead(T(STR_W_NAV_INVENTORY));
+    html += webShellHeader();
+    html += F("<div class='grid'><div class='card wide'><h2>Spool #");
+    html += String((unsigned)id);
+    html += F("</h2><p class='hint'><a class='go' href='/backend'>");
+    html += T(STR_W_NAV_BACKEND);
+    html += F(" &#8599;</a></p></div></div>");
+    html += webShellFoot();
+    srv.sendHeader("X-Frame-Options", "DENY");
+    srv.send(200, "text/html", html);
   });
 
   static char* s_imp_buf = nullptr;
