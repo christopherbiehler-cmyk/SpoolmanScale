@@ -39,6 +39,7 @@ Tabelle leer bzw. werden als "noch nicht" vermerkt.
 | D-24 | "Lager wird geladen" direkt nach dem Start (N-18) | Hinweis erscheint und verschwindet nach dem Laden | Chris | 3 |
 | D-25 | Verlauf: Wägungen erscheinen in Sicherung und Export (N-08, N-12) | Wägungen stehen in history des Exports | Chris | 5 |
 | D-26 | OTA-Update: vorher frischer Stand und Export-Platz (C-19) | vor dem Update neuer Stand und neuer Export-Slot | Chris | 5 |
+| D-27 | Web: Lager endgueltig loeschen (Wartung) | Rueckfrage nennt Spulenzahl, danach Profil Spoolman und Karte leer | Chris | 5 |
 
 ## Automatische Berichte im PR
 
@@ -83,6 +84,7 @@ plus Link zum CI-Lauf (N-34). Das CI-Artefakt heisst `firmware-<env>-<hash>`.
 | D-24 |          |       |       |          |           |
 | D-25 |          |       |       |          |           |
 | D-26 |          |       |       |          |           |
+| D-27 |          |       |       |          |           |
 ```
 
 Beispielzeile (Format, nicht ausfuellen):
