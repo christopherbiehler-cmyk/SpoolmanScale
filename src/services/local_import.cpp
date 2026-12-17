@@ -267,6 +267,42 @@ LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
   // Archived spools: written into the archive file and index (up to 2000).
   // A new import replaces the archive too: a backup without archive is empty.
   JsonArrayConst archive = doc["archive"].as<JsonArrayConst>();
+  if (dev && !archive.isNull()) {
+    // First pass: ids and keys present, well formed and unique. All LS-13
+    // cases are decided here, before the archive file is touched.
+    const uint32_t n = archive.size();
+    const uint32_t cap = n ? n : 1u;
+    uint32_t* ids = (uint32_t*)heap_caps_malloc(cap * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    char (*keys)[LS_KEY_CHARS + 1] =
+        (char (*)[LS_KEY_CHARS + 1])heap_caps_malloc(cap * (LS_KEY_CHARS + 1), MALLOC_CAP_SPIRAM);
+    if (!ids || !keys) {
+      heap_caps_free(ids); heap_caps_free(keys);
+      if (err && err_size) snprintf(err, err_size, "LS-14");
+      heap_caps_free(st);
+      return LS_ERR_FULL;
+    }
+    int ai = 0;
+    for (JsonObjectConst sj : archive) {
+      const uint32_t id = (uint32_t)(sj["id"] | 0);
+      if (!id) { fail(err, err_size, "archive.id", ai); heap_caps_free(ids); heap_caps_free(keys); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+      const char* k = sj["extra"]["ss_key"] | "";
+      char key[LS_KEY_CHARS + 1] = "";
+      if (k[0]) {
+        if (strlen(k) != LS_KEY_CHARS) { fail(err, err_size, "archive.ss_key", ai); heap_caps_free(ids); heap_caps_free(keys); heap_caps_free(st); return LS_ERR_BAD_ARG; }
+        snprintf(key, sizeof(key), "%s", k);
+      }
+      for (int j = 0; j < ai; j++) {
+        if (ids[j] == id) { fail(err, err_size, "archive.id", ai); heap_caps_free(ids); heap_caps_free(keys); heap_caps_free(st); return LS_ERR_DUPLICATE; }
+        if (key[0] && strncmp(keys[j], key, LS_KEY_CHARS) == 0) { fail(err, err_size, "archive", ai); heap_caps_free(ids); heap_caps_free(keys); heap_caps_free(st); return LS_ERR_DUPLICATE; }
+      }
+      ids[ai] = id;
+      memcpy(keys[ai], key, LS_KEY_CHARS);
+      keys[ai][LS_KEY_CHARS] = '\0';
+      ai++;
+    }
+    heap_caps_free(ids);
+    heap_caps_free(keys);
+  }
   if (dev) {
     if (!archive.isNull() && archive.size() > LS_MAX_ARCHIVE_SPOOLS) {
       if (err && err_size) snprintf(err, err_size, "archive");
