@@ -273,6 +273,7 @@ def cmd_c1(args):
     archive_ok = False
     archive_count = 0
     ls18_ok = False
+    restore_ok = False
     if export_ok and st_imp == 200:
         st, lst = dev.get_json("/api/v1/spool?allow_archived=true")
         if st == 200 and isinstance(lst, list) and len(lst) == 400:
@@ -290,6 +291,13 @@ def cmd_c1(args):
         except Exception:
             j18 = {}
         ls18_ok = (st18 == 422 and j18.get("code") == "LS-18")
+        # Free one active slot, then bring an archived spool back.
+        dev.request("DELETE", "/api/v1/spool/%d" % ids[1])
+        st_r, _ = dev.request("PATCH", "/api/v1/spool/100000",
+                              json.dumps({"archived": False}).encode(),
+                              {"Content-Type": "text/plain"})
+        s_r = dev.status() or {}
+        restore_ok = (st_r == 200 and s_r.get("active") == 400 and s_r.get("archive") == 1999)
     elif export_ok:
         import_ok = False
 
@@ -319,6 +327,7 @@ def cmd_c1(args):
               "| Export -> leeren -> Import | gleich | %s |" % mark(import_ok),
               "| 2.000 archivierte Spulen importiert | archive == 2000 | %s |" % mark(archive_ok, str(archive_count)),
               "| Archiv voll (2001.) | 422 LS-18 | %s |" % mark(ls18_ok),
+              "| Archiv zurueckholen | aktiv 400, Archiv 1999 | %s |" % mark(restore_ok),
               ""]
     report = "\n".join(lines)
     if args.out:

@@ -201,9 +201,10 @@ LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
     i++;
   }
   // Archived spools: written into the archive file and index (up to 2000).
+  // A new import replaces the archive too: a backup without archive is empty.
   JsonArrayConst archive = doc["archive"].as<JsonArrayConst>();
-  if (!archive.isNull()) {
-    if (!dev || archive.size() > LS_MAX_ARCHIVE_SPOOLS) {
+  if (dev) {
+    if (!archive.isNull() && archive.size() > LS_MAX_ARCHIVE_SPOOLS) {
       if (err && err_size) snprintf(err, err_size, "archive");
       heap_caps_free(st);
       return LS_ERR_ARCHIVE_FULL;
@@ -213,6 +214,8 @@ LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
       heap_caps_free(st);
       return LS_ERR_IO;
     }
+  }
+  if (!archive.isNull()) {
     int ai = 0;
     for (JsonObjectConst sj : archive) {
       LsSpoolRec s = {};
