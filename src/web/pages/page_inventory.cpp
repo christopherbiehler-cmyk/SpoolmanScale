@@ -25,6 +25,7 @@
 #include "lang.h"
 
 #define INV_PAGE_BUF 4096u
+#define INV_IMPORT_MAX (4u * 1024u * 1024u)
 
 static const char* label() { return T(STR_W_NAV_INVENTORY); }
 static bool applies() { return backendProfileIsLocal(); }
@@ -662,7 +663,7 @@ static void routes(WebServer& srv) {
       s_imp_refused = !webAllowed(srv, GATE_MAINT);
       if (!s_imp_refused) {
         if (s_imp_buf) { heap_caps_free(s_imp_buf); s_imp_buf = nullptr; }
-        s_imp_buf = (char*)heap_caps_malloc(600 * 1024, MALLOC_CAP_SPIRAM);
+        s_imp_buf = (char*)heap_caps_malloc(INV_IMPORT_MAX, MALLOC_CAP_SPIRAM);
         s_imp_len = 0;
         if (!s_imp_buf) { s_imp_refused = true; snprintf(s_imp_err, sizeof(s_imp_err), "no memory"); }
       }
@@ -673,7 +674,7 @@ static void routes(WebServer& srv) {
       return;
     }
     if (up.status == UPLOAD_FILE_WRITE) {
-      if (s_imp_len + up.currentSize >= 600 * 1024) {
+      if (s_imp_len + up.currentSize >= INV_IMPORT_MAX) {
         s_imp_failed = true; snprintf(s_imp_err, sizeof(s_imp_err), "file too large");
         return;
       }

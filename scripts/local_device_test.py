@@ -65,7 +65,7 @@ class Device:
         except Exception:
             return st, None
 
-    def upload(self, path, field, filename, data):
+    def upload(self, path, field, filename, data, timeout=60.0):
         boundary = "----ls" + uuid.uuid4().hex
         pre = ("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
                "Content-Type: application/json\r\n\r\n" % (boundary, field, filename)).encode()
@@ -73,7 +73,7 @@ class Device:
         body = pre + data + post
         st, resp = self.request("POST", path, body,
                                 {"Content-Type": "multipart/form-data; boundary=" + boundary},
-                                timeout=60.0)
+                                timeout=timeout)
         try:
             return st, json.loads(resp.decode("utf-8"))
         except Exception:
@@ -250,17 +250,46 @@ def cmd_c1(args):
     time.sleep(1.5)
     wait_ready(dev, 60)
     st_imp, imp = (0, None)
+    backup_bytes = exp
     if export_ok:
-        st_imp, imp = dev.upload("/api/local/test/import", "file", "backup.json", exp)
-        wait_until(lambda: not (dev.status() or {}).get("importing", True), 60, 0.2)
+        base_sp = exported["spools"][0]
+        arch = []
+        for i in range(2000):
+            sp = json.loads(json.dumps(base_sp))
+            sp["id"] = 100000 + i
+            sp["archived"] = True
+            ext = dict(sp.get("extra") or {})
+            ext["ss_key"] = "AR%06d" % (i + 1)
+            sp["extra"] = ext
+            arch.append(sp)
+        backup = dict(exported)
+        backup["archive"] = arch
+        backup_bytes = json.dumps(backup).encode("utf-8")
+        st_imp, imp = dev.upload("/api/local/test/import", "file", "backup.json", backup_bytes,
+                                 timeout=600.0)
+        wait_until(lambda: not (dev.status() or {}).get("importing", True), 120, 0.2)
         wait_ready(dev, 60)
     import_ok = False
+    archive_ok = False
+    archive_count = 0
+    ls18_ok = False
     if export_ok and st_imp == 200:
         st, lst = dev.get_json("/api/v1/spool?allow_archived=true")
         if st == 200 and isinstance(lst, list) and len(lst) == 400:
             got = {sp["id"]: sp.get("remaining_weight") for sp in lst}
             want = {sp["id"]: sp.get("remaining_weight") for sp in exported["spools"]}
             import_ok = got == want
+        s_imp_status = dev.status() or {}
+        archive_count = s_imp_status.get("archive", 0)
+        archive_ok = archive_count == 2000
+        st18, b18 = dev.request("PATCH", "/api/v1/spool/%d" % ids[0],
+                                json.dumps({"archived": True}).encode(),
+                                {"Content-Type": "text/plain"})
+        try:
+            j18 = json.loads(b18.decode("utf-8"))
+        except Exception:
+            j18 = {}
+        ls18_ok = (st18 == 422 and j18.get("code") == "LS-18")
     elif export_ok:
         import_ok = False
 
@@ -288,7 +317,8 @@ def cmd_c1(args):
               "| Antwortzeit Spule per Tag | unter 20 ms | %s |" % mark(scan_avg < 20.0, "%.1f ms" % scan_avg),
               "| 400 aktiv nach Neustart | 0 Abweichungen | %s |" % mark(mismatch == 0, "%d" % mismatch),
               "| Export -> leeren -> Import | gleich | %s |" % mark(import_ok),
-              "| 2.000 archivierte Spulen | Abnahme 400 + 2000 | rot (Archiv-Ablage im Store noch auf 400 begrenzt) |",
+              "| 2.000 archivierte Spulen importiert | archive == 2000 | %s |" % mark(archive_ok, str(archive_count)),
+              "| Archiv voll (2001.) | 422 LS-18 | %s |" % mark(ls18_ok),
               ""]
     report = "\n".join(lines)
     if args.out:

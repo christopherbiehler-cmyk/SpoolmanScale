@@ -145,14 +145,14 @@ void localTestRoutes(WebServer& srv) {
     HTTPUpload& up = srv.upload();
     if (up.status == UPLOAD_FILE_START) {
       s_imp_ok = false; s_imp_bad = false; s_imp_err[0] = '\0';
-      s_imp_buf = (char*)heap_caps_malloc(700 * 1024, MALLOC_CAP_SPIRAM);
+      s_imp_buf = (char*)heap_caps_malloc(4u * 1024u * 1024u, MALLOC_CAP_SPIRAM);
       s_imp_len = 0;
       if (!s_imp_buf) s_imp_bad = true;
       return;
     }
     if (s_imp_bad || !s_imp_buf) return;
     if (up.status == UPLOAD_FILE_WRITE) {
-      if (s_imp_len + up.currentSize >= 700 * 1024) { s_imp_bad = true; return; }
+      if (s_imp_len + up.currentSize >= 4u * 1024u * 1024u) { s_imp_bad = true; return; }
       memcpy(s_imp_buf + s_imp_len, up.buf, up.currentSize);
       s_imp_len += up.currentSize;
     } else if (up.status == UPLOAD_FILE_END) {

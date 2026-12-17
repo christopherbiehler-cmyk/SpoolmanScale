@@ -201,7 +201,6 @@ static void readCardInventoryId(char* out, size_t n) {
   }
   (void)n;
 }
-// Reads the spool count hint from info.json on the card (0 when unreadable).
 static uint32_t readCardCount() {
   uint8_t buf[LS_INFO_FILE_BYTES];
   if (!s_io.file_exists(s_io.ctx, LS_PATH_INFO)) return 0;
@@ -360,7 +359,6 @@ bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
   xSemaphoreGive(s_cat_req_mtx);
   return ok;
 }
-// ---- daily export slots (P5): export/slot_1 .. slot_7.json ----
 static uint8_t* s_exp_buf = nullptr;
 static uint32_t s_export_tried_ms = 0;
 static uint32_t s_stand_seen_seq = 0;
@@ -986,11 +984,12 @@ size_t localStorageTestJson(char* out, size_t n) {
   return (size_t)snprintf(out, n,
     "{\"inited\":true,\"loading\":%s,\"writing\":%s,\"msg\":\"%s\",\"boot\":%d,"
     "\"phase\":%d,\"seq\":%u,\"stand_seq\":%u,\"dirty\":%s,\"card_failed\":%d,"
-    "\"active\":%d,\"hist_used\":%u,\"uptime_ms\":%u,\"heap_free\":%u,"
+    "\"active\":%d,\"archive\":%u,\"hist_used\":%u,\"uptime_ms\":%u,\"heap_free\":%u,"
     "\"heap_min\":%u,\"psram_free\":%u,\"psram_size\":%u,\"importing\":%s}",
     loading ? "true" : "false", writing ? "true" : "false",
     writing ? "schreibe Stand" : "", boot, phase, (unsigned)seq, (unsigned)stand,
-    dirty ? "true" : "false", failed, (int)active, (unsigned)hist,
+    dirty ? "true" : "false", failed, (int)active,
+    (unsigned)(s_dev->archive ? s_dev->archive->count : 0), (unsigned)hist,
     (unsigned)millis(), (unsigned)esp_get_free_heap_size(),
     (unsigned)esp_get_minimum_free_heap_size(),
     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
