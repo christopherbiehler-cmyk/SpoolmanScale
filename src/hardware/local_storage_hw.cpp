@@ -818,6 +818,14 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     return true;
   }
   if (!s_dev || !s_lock) return false;
+  // Loading guard first: archive operations may never touch a half loaded store.
+  xSemaphoreTake(s_lock, portMAX_DELAY);
+  const bool loading = s_dev->loading;
+  xSemaphoreGive(s_lock);
+  if (loading) {
+    snprintf(out, out_size, "{\"message\":\"loading\",\"code\":\"LS-20\"}");
+    *status = 503; return true;
+  }
   if (req.method && req.path) {
     const bool single = !strncmp(req.path, "/api/v1/spool/", 14) && !strchr(req.path + 14, '/');
     if (single && strcmp(req.method, "PATCH") == 0) {
@@ -837,12 +845,6 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     }
   }
   xSemaphoreTake(s_lock, portMAX_DELAY);
-  if (s_dev->loading) {
-    xSemaphoreGive(s_lock);
-    snprintf(out, out_size, "{\"message\":\"loading\",\"code\":\"LS-20\"}");
-    *status = 503;
-    return true;
-  }
   LsCatalogIo cio = { nullptr, nullptr, 0 };
   if (s_cat_slot >= 0 || s_cat_damaged) {
     cio.read = catHwRead;
