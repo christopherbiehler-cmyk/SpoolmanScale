@@ -52,3 +52,19 @@ int lsCatalogIndexJson(const LsCatalogIo& io, char* out, size_t out_size);
 // filter is always true. Status as above; unknown pair answers 200 with [].
 int lsCatalogListJson(const LsCatalogIo& io, const char* maker, const char* material,
                       char* out, size_t out_size);
+
+// Streaming variant of the same list, in small pieces, so a large maker/material
+// list never needs a big PSRAM buffer (N-13, C-10). Begin/step/end:
+//   step returns 0 with data/len, 1 when done, 2 damaged (422), 3 read error
+//   (500), -1 no catalog (404). buf/buf_size is the working piece buffer.
+struct LsCatalogListStream;
+struct LsCatalogListBegin {
+  const LsCatalogIo* io;
+  const char* maker;
+  const char* material;
+  char* buf;
+  size_t buf_size;
+};
+bool lsCatalogListBegin(const LsCatalogListBegin& in, LsCatalogListStream** out);
+int  lsCatalogListStep(LsCatalogListStream* s, const char** data, size_t* len);
+void lsCatalogListEnd(LsCatalogListStream* s);

@@ -74,6 +74,23 @@ int main(int argc, char** argv) {
     st = lsCatalogIndexJson(io, out, sizeof(out));
   } else if (strcmp(argv[1], "list") == 0 && argc >= 5) {
     st = lsCatalogListJson(io, argv[3], argv[4], out, sizeof(out));
+  } else if (strcmp(argv[1], "stream") == 0 && argc >= 5) {
+    static char work[512];
+    LsCatalogListStream* ss = nullptr;
+    LsCatalogListBegin beg = { &io, argv[3], argv[4], work, sizeof(work) };
+    if (!lsCatalogListBegin(beg, &ss)) return 1;
+    size_t p = 0;
+    for (;;) {
+      const char* d = nullptr; size_t l = 0;
+      const int r = lsCatalogListStep(ss, &d, &l);
+      if (r == 1) break;
+      if (r != 0) return 1;
+      if (p + l < sizeof(out)) { memcpy(out + p, d, l); p += l; }
+    }
+    lsCatalogListEnd(ss);
+    out[p] = '\0';
+    puts(out);
+    return 0;
   } else if (strcmp(argv[1], "bad") == 0) {
     g_data[0] ^= 0xFF;
     st = lsCatalogIndexJson(io, out, sizeof(out));
@@ -136,6 +153,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert e["color_hexes"] == ["112233", "445566"]
     assert e["multi_color_direction"] == "coaxial"
     assert abs(e["density"] - 1.27) < 1e-4 and e["weight"] == 1000
+
+    out = subprocess.run([str(binary), "stream", str(catalog), "Polymaker", "PLA"],
+                         check=True, capture_output=True, text=True).stdout
+    assert json.loads(out) == entries, "stream output differs from list"
 
     out = subprocess.run([str(binary), "list", str(catalog), "bambu lab", "pla"],
                          check=True, capture_output=True, text=True).stdout

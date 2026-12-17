@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -290,3 +291,106 @@ int lsCatalogListJson(const LsCatalogIo& io, const char* maker, const char* mate
   jwCh(&w, ']');
   return w.ok ? 200 : 500;
 }
+
+// ------------------------------------------------------------
+//  Streaming variant (N-13): the list piece by piece.
+// ------------------------------------------------------------
+
+struct LsCatalogListStream {
+  const LsCatalogIo* io;
+  char maker[32];
+  char material[17];
+  LsCatalogHdr h;
+  CatReader pr, er;
+  uint32_t pair_i;
+  uint32_t entries_left;
+  bool first;
+  uint8_t phase;   // 0 "[", 1 pairs, 2 entries, 3 done
+  char* buf;
+  size_t buf_size;
+};
+
+bool lsCatalogListBegin(const LsCatalogListBegin& in, LsCatalogListStream** out) {
+  const LsCatalogIo& io = *in.io;
+  const char* maker = in.maker;
+  const char* material = in.material;
+  char* buf = in.buf;
+  const size_t buf_size = in.buf_size;
+  if (!io.read || io.size < LS_CATALOG_HEADER_BYTES || !out || !buf || buf_size < 512) return false;
+  LsCatalogHdr h;
+  if (!catReadHeader(io, &h)) return false;
+  LsCatalogListStream* s = (LsCatalogListStream*)malloc(sizeof(LsCatalogListStream));
+  if (!s) return false;
+  memset(s, 0, sizeof(*s));
+  s->io = &io;
+  snprintf(s->maker, sizeof(s->maker), "%s", maker ? maker : "");
+  snprintf(s->material, sizeof(s->material), "%s", material ? material : "");
+  s->h = h;
+  s->buf = buf;
+  s->buf_size = buf_size;
+  catReaderInit(&s->pr, &io, LS_CATALOG_HEADER_BYTES, h.entries_offset);
+  s->phase = 0;
+  s->first = true;
+  *out = s;
+  return true;
+}
+
+int lsCatalogListStep(LsCatalogListStream* s, const char** data, size_t* len) {
+  if (!s) return 1;
+  if (s->phase == 0) {
+    s->phase = 1;
+    *data = "[";
+    *len = 1;
+    return 0;
+  }
+  if (s->phase == 1) {
+    // find the next matching pair
+    for (; s->pair_i < s->h.pair_count; s->pair_i++) {
+      uint8_t rec[LS_CATALOG_PAIR_BYTES];
+      if (!catRead(&s->pr, rec, sizeof(rec))) return 3;
+      char m[32], mat[17];
+      const size_t mn = boundedLen((const char*)rec, LS_CATALOG_MAKER_MAX);
+      memcpy(m, rec, mn); m[mn] = '\0';
+      const size_t matn = boundedLen((const char*)rec + 32, LS_CATALOG_MATERIAL_MAX);
+      memcpy(mat, rec + 32, matn); mat[matn] = '\0';
+      if (strcasecmp(m, s->maker) != 0 || strcasecmp(mat, s->material) != 0) continue;
+      const uint32_t off = rdU32(rec + 56);
+      const uint32_t bytes = rdU32(rec + 60);
+      if (off < s->h.entries_offset || off > s->h.data_bytes || bytes > s->h.data_bytes - off) return 2;
+      catReaderInit(&s->er, s->io, off, off + bytes);
+      s->entries_left = bytes;
+      s->phase = 2;
+      s->pair_i++;
+      break;
+    }
+    if (s->phase != 2) { s->phase = 3; *data = "]"; *len = 1; return 0; }
+  }
+  if (s->phase == 2) {
+    while (s->entries_left > 0) {
+      uint8_t len8[8];
+      if (s->entries_left < 8 || !catRead(&s->er, len8, 8)) return 3;
+      s->entries_left -= 8;
+      unsigned str_total = 0;
+      for (int k = 0; k < 8; k++) str_total += len8[k];
+      if (str_total + 20 > CAT_ENTRY_MAX_BYTES || str_total + 20 > s->entries_left) return 2;
+      uint8_t body[CAT_ENTRY_MAX_BYTES];
+      if (!catRead(&s->er, body, str_total + 20)) return 3;
+      s->entries_left -= str_total + 20;
+      Jw w;
+      jwInit(&w, s->buf, s->buf_size);
+      if (!s->first) jwCh(&w, ',');
+      s->first = false;
+      if (!emitEntry(&w, len8, body)) return 2;
+      if (!w.ok) return 3;
+      *data = s->buf;
+      *len = w.pos;
+      return 0;
+    }
+    s->phase = 1;
+    return lsCatalogListStep(s, data, len);
+  }
+  if (s->phase == 3) return 1;
+  return 1;
+}
+
+void lsCatalogListEnd(LsCatalogListStream* s) { free(s); }

@@ -111,8 +111,7 @@ static File* hwFile(const char* path) {
 }
 static void hwFileClose() { if (s_cache_open) { s_cache.close(); s_cache_open = false; } }
 static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
-  (void)ctx; if (SD.exists(path)) return false; if (!s_dev) return false; if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
-  File f = SD.open(path, FILE_WRITE); if (!f) return false; memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES); uint32_t left = size; bool ok = true;
+  (void)ctx; if (SD.exists(path)) return false; if (!s_dev) return false; if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose(); File f = SD.open(path, FILE_WRITE); if (!f) return false; memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES); uint32_t left = size; bool ok = true;
   while (left > 0) {
     const uint32_t n = left > LS_STATE_PIECE_BYTES ? LS_STATE_PIECE_BYTES : left;
     if (f.write(s_dev->load_buf, n) != n) { ok = false; break; }
@@ -121,41 +120,29 @@ static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
   f.close(); return ok;
 }
 static bool hwFileSize(void* ctx, const char* path, uint32_t* out) {
-  (void)ctx; File* f = hwFile(path); if (!f) return false; if (out) *out = (uint32_t)f->size();
-  return true;
+  (void)ctx; File* f = hwFile(path); if (!f) return false; if (out) *out = (uint32_t)f->size(); return true;
 }
 static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len) {
-  (void)ctx; File* f = hwFile(path); if (!f) return false;
-  return f->seek(off) && f->read(buf, len) == (int)len;
+  (void)ctx; File* f = hwFile(path); if (!f) return false; return f->seek(off) && f->read(buf, len) == (int)len;
 }
 static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len) {
-  (void)ctx; if (s_test_fail_write) return false; File* f = hwFile(path); if (!f) return false;
-  return f->seek(off) && f->write(buf, len) == (int)len;
+  (void)ctx; if (s_test_fail_write) return false; File* f = hwFile(path); if (!f) return false; return f->seek(off) && f->write(buf, len) == (int)len;
 }
 static bool initIo() {
-  s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL); if (!s_part) return false; if (s_part->size < DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES) return false;
-  memset(&s_io, 0, sizeof(s_io)); s_io.flash_read = hwFlashRead; s_io.flash_write = hwFlashWrite; s_io.flash_erase = hwFlashErase;
-  s_io.dir_ensure = hwDirEnsure; s_io.file_exists = hwFileExists; s_io.file_create = hwFileCreate; s_io.file_size = hwFileSize;
-  s_io.file_read = hwFileRead; s_io.file_write = hwFileWrite; s_io.card_present = sd_available;
+  s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL); if (!s_part) return false; if (s_part->size < DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES) return false; memset(&s_io, 0, sizeof(s_io)); s_io.flash_read = hwFlashRead; s_io.flash_write = hwFlashWrite; s_io.flash_erase = hwFlashErase;
+  s_io.dir_ensure = hwDirEnsure; s_io.file_exists = hwFileExists; s_io.file_create = hwFileCreate; s_io.file_size = hwFileSize; s_io.file_read = hwFileRead; s_io.file_write = hwFileWrite; s_io.card_present = sd_available;
   return true;
 }
 static bool allocStorage() {
   if (s_store) return true;
-  s_lock = xSemaphoreCreateMutex(); if (!s_lock) return false;
-  s_cat_done = xSemaphoreCreateBinary();
-  s_cat_req_mtx = xSemaphoreCreateMutex();
-  if (!s_cat_done || !s_cat_req_mtx) return false;
-  s_arch_done = xSemaphoreCreateBinary();
-  s_arch_mtx = xSemaphoreCreateMutex();
+  s_lock = xSemaphoreCreateMutex(); if (!s_lock) return false; s_cat_done = xSemaphoreCreateBinary();
+  s_cat_req_mtx = xSemaphoreCreateMutex(); if (!s_cat_done || !s_cat_req_mtx) return false;
+  s_arch_done = xSemaphoreCreateBinary(); s_arch_mtx = xSemaphoreCreateMutex();
   if (!s_arch_done || !s_arch_mtx) return false;
-  s_store = (LsStore*)heap_caps_malloc(sizeof(LsStore), MALLOC_CAP_SPIRAM);
-  s_arch = (LsArchiveIndex*)heap_caps_malloc(sizeof(LsArchiveIndex), MALLOC_CAP_SPIRAM);
-  s_dev = (LsStorage*)heap_caps_malloc(sizeof(LsStorage), MALLOC_CAP_SPIRAM);
-  if (!s_store || !s_arch || !s_dev) return false;
-  memset(s_store, 0, sizeof(LsStore));
-  memset(s_arch, 0, sizeof(LsArchiveIndex));
-  memset(s_dev, 0, sizeof(LsStorage));
-  return true;
+  s_store = (LsStore*)heap_caps_malloc(sizeof(LsStore), MALLOC_CAP_SPIRAM); s_arch = (LsArchiveIndex*)heap_caps_malloc(sizeof(LsArchiveIndex), MALLOC_CAP_SPIRAM);
+  s_dev = (LsStorage*)heap_caps_malloc(sizeof(LsStorage), MALLOC_CAP_SPIRAM); if (!s_store || !s_arch || !s_dev) return false;
+  memset(s_store, 0, sizeof(LsStore)); memset(s_arch, 0, sizeof(LsArchiveIndex));
+  memset(s_dev, 0, sizeof(LsStorage)); return true;
 }
 static void readCardInventoryId(char* out, size_t n) {
   out[0] = '\0';
@@ -549,6 +536,18 @@ static bool doSetup() {
 }
 bool localStorageReady() { return s_inited; }
 void localStorageFileClose() { hwFileClose(); }
+int localStorageCatalogStatus() {
+  if (s_cat_slot >= 0) return 1;
+  return s_cat_damaged ? 2 : 0;
+}
+bool localStorageCatalogIo(LsCatalogIo* out) {
+  if (!out) return false;
+  out->ctx = nullptr; out->read = nullptr; out->size = 0;
+  if (s_cat_slot < 0 && !s_cat_damaged) return false;
+  out->read = catHwRead;
+  out->size = (uint32_t)LS_CATALOG_FILE_BYTES;
+  return true;
+}
 bool localStorageLoading() { return s_inited && s_dev && s_dev->loading; }
 LocalStorageState localStorageState() { return s_act_state; }
 uint32_t localStorageFoundCount() { return s_found_count; }
