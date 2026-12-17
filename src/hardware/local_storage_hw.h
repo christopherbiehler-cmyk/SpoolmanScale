@@ -71,6 +71,14 @@ struct LocalCatalogInfo {
   uint32_t build_time;
   uint32_t payload_crc;
 };
+// Creates the read-handshake semaphores; called by allocStorage().
+bool localCatalogInit();
+// The loop half of the catalog: parked reads and the one-time scan.
+void localCatalogTick();
+void localCatalogScanIfNeeded();
+void localCatalogResetScan();
+// The storage I/O (initIo() sets it); exposed for local_catalog_hw.cpp.
+LsIo* localStorageIo();
 void localCatalogRefresh();
 LocalCatalogInfo localCatalogInfo();
 // Web upload (loop task): the file arrives in chunks; the header is written

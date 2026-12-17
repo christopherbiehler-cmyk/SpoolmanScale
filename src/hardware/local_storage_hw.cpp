@@ -39,9 +39,6 @@ static volatile uint32_t s_found_count = 0;
 static int s_last_boot = 0;
 static char s_card_id[LS_INV_ID_CHARS + 1u] = "";
 #define LS_NVS_INV_ID "ls_inv_id"
-#define LS_CAT_UP_BUF_BYTES 4096u
-static int s_cat_slot = -1;
-static bool s_cat_damaged = false;
 static volatile bool s_test_fail_write = false, s_test_fail_journal = false;
 static bool s_logged_card_fail = false;
 static volatile bool s_arch_req = false;
@@ -55,63 +52,70 @@ static size_t s_arch_out_size = 0;
 static int s_arch_status = 500;
 static SemaphoreHandle_t s_arch_done = nullptr;
 static SemaphoreHandle_t s_arch_mtx = nullptr;
-static LsCatalogHdr s_cat_hdr = {};
-static bool s_cat_scanned = false;
-static volatile bool s_cat_req = false;
-static uint32_t s_cat_req_off = 0, s_cat_req_len = 0;
-static uint8_t* s_cat_req_dst = nullptr;
-static volatile uint32_t s_cat_req_res = 0;
-static SemaphoreHandle_t s_cat_done = nullptr;
 struct LocalErrEv { char code[5]; uint32_t at; };
 static LocalErrEv s_err_ring[5];
 static uint8_t s_err_head = 0;
 static uint8_t s_err_count = 0;
 static void noteErr(const char* code) {
   if (!code || !code[0]) return;
-  LocalErrEv& e = s_err_ring[s_err_head]; snprintf(e.code, sizeof(e.code), "%s", code); const time_t t = time(nullptr); e.at = t > 1000000000 ? (uint32_t)t : 0; s_err_head = (uint8_t)((s_err_head + 1u) % 5u); if (s_err_count < 5) s_err_count++;
+  LocalErrEv& e = s_err_ring[s_err_head];
+  snprintf(e.code, sizeof(e.code), "%s", code);
+  const time_t t = time(nullptr);
+  e.at = t > 1000000000 ? (uint32_t)t : 0;
+  s_err_head = (uint8_t)((s_err_head + 1u) % 5u);
+  if (s_err_count < 5) s_err_count++;
 }
-static SemaphoreHandle_t s_cat_req_mtx = nullptr;
-static bool s_cat_up_active = false;
-static bool s_cat_up_hdr_ok = false;
-static bool s_cat_up_failed = false;
-static uint8_t s_cat_up_slot = 0;
-static uint8_t s_cat_up_hdr[LS_CATALOG_HEADER_BYTES];
-static LsCatalogHdr s_cat_up_h = {};
-static uint32_t s_cat_up_recv = 0;
-static uint32_t s_cat_up_crc = 0;
-static uint32_t s_cat_up_crc2 = 0;
-static uint32_t s_cat_up_fpos = 0;
-static uint32_t s_cat_up_woff = 0;
-static uint32_t s_cat_up_buflen = 0;
-static uint8_t* s_cat_up_buf = nullptr;
 static bool hwFlashRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
-  (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false; return esp_partition_read(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
+  (void)ctx;
+  if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
+  return esp_partition_read(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
 static bool hwFlashWrite(void* ctx, uint32_t off, const uint8_t* buf, uint32_t len) {
-  (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false; return esp_partition_write(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
+  (void)ctx;
+  if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
+  return esp_partition_write(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
 static bool hwFlashErase(void* ctx, uint32_t sector) {
-  (void)ctx; if (!s_part || sector >= LS_FLASH_SECTORS) return false;
+  (void)ctx;
+  if (!s_part || sector >= LS_FLASH_SECTORS) return false;
   return esp_partition_erase_range(s_part, DATA_LOCAL_BUFFER_OFFSET + sector * LS_FLASH_SECTOR_BYTES,
                                    LS_FLASH_SECTOR_BYTES) == ESP_OK;
 }
 static bool hwDirEnsure(void* ctx, const char* path) {
-  (void)ctx; if (SD.exists(path)) return true; return SD.mkdir(path);
+  (void)ctx;
+  if (SD.exists(path)) return true;
+  return SD.mkdir(path);
 }
 static bool hwFileExists(void* ctx, const char* path) {
-  (void)ctx; return SD.exists(path);
+  (void)ctx;
+  return SD.exists(path);
 }
 static File s_cache;
 static char s_cache_path[64];
 static bool s_cache_open = false;
 static File* hwFile(const char* path) {
   if (s_cache_open && strcmp(s_cache_path, path) == 0) return &s_cache;
-  if (s_cache_open) { s_cache.close(); s_cache_open = false; }
-  s_cache = SD.open(path, "r+"); if (!s_cache) return nullptr; snprintf(s_cache_path, sizeof(s_cache_path), "%s", path); s_cache_open = true; return &s_cache;
+  if (s_cache_open) {
+    s_cache.close();
+    s_cache_open = false;
+  }
+  s_cache = SD.open(path, "r+");
+  if (!s_cache) return nullptr;
+  snprintf(s_cache_path, sizeof(s_cache_path), "%s", path);
+  s_cache_open = true;
+  return &s_cache;
 }
 static void hwFileClose() { if (s_cache_open) { s_cache.close(); s_cache_open = false; } }
 static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
-  (void)ctx; if (SD.exists(path)) return false; if (!s_dev) return false; if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose(); File f = SD.open(path, FILE_WRITE); if (!f) return false; memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES); uint32_t left = size; bool ok = true;
+  (void)ctx;
+  if (SD.exists(path)) return false;
+  if (!s_dev) return false;
+  if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
+  File f = SD.open(path, FILE_WRITE);
+  if (!f) return false;
+  memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES);
+  uint32_t left = size;
+  bool ok = true;
   while (left > 0) {
     const uint32_t n = left > LS_STATE_PIECE_BYTES ? LS_STATE_PIECE_BYTES : left;
     if (f.write(s_dev->load_buf, n) != n) { ok = false; break; }
@@ -120,29 +124,59 @@ static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
   f.close(); return ok;
 }
 static bool hwFileSize(void* ctx, const char* path, uint32_t* out) {
-  (void)ctx; File* f = hwFile(path); if (!f) return false; if (out) *out = (uint32_t)f->size(); return true;
+  (void)ctx;
+  File* f = hwFile(path);
+  if (!f) return false;
+  if (out) *out = (uint32_t)f->size();
+  return true;
 }
 static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len) {
-  (void)ctx; File* f = hwFile(path); if (!f) return false; return f->seek(off) && f->read(buf, len) == (int)len;
+  (void)ctx;
+  File* f = hwFile(path);
+  if (!f) return false;
+  return f->seek(off) && f->read(buf, len) == (int)len;
 }
 static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len) {
-  (void)ctx; if (s_test_fail_write) return false; File* f = hwFile(path); if (!f) return false; return f->seek(off) && f->write(buf, len) == (int)len;
+  (void)ctx;
+  if (s_test_fail_write) return false;
+  File* f = hwFile(path);
+  if (!f) return false;
+  return f->seek(off) && f->write(buf, len) == (int)len;
 }
+LsIo* localStorageIo() { return &s_io; }
 static bool initIo() {
-  s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL); if (!s_part) return false; if (s_part->size < DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES) return false; memset(&s_io, 0, sizeof(s_io)); s_io.flash_read = hwFlashRead; s_io.flash_write = hwFlashWrite; s_io.flash_erase = hwFlashErase;
-  s_io.dir_ensure = hwDirEnsure; s_io.file_exists = hwFileExists; s_io.file_create = hwFileCreate; s_io.file_size = hwFileSize; s_io.file_read = hwFileRead; s_io.file_write = hwFileWrite; s_io.card_present = sd_available;
+  s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
+  if (!s_part) return false;
+  if (s_part->size < DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES) return false;
+  memset(&s_io, 0, sizeof(s_io));
+  s_io.flash_read = hwFlashRead;
+  s_io.flash_write = hwFlashWrite;
+  s_io.flash_erase = hwFlashErase;
+  s_io.dir_ensure = hwDirEnsure;
+  s_io.file_exists = hwFileExists;
+  s_io.file_create = hwFileCreate;
+  s_io.file_size = hwFileSize;
+  s_io.file_read = hwFileRead;
+  s_io.file_write = hwFileWrite;
+  s_io.card_present = sd_available;
   return true;
 }
 static bool allocStorage() {
   if (s_store) return true;
-  s_lock = xSemaphoreCreateMutex(); if (!s_lock) return false; s_cat_done = xSemaphoreCreateBinary();
-  s_cat_req_mtx = xSemaphoreCreateMutex(); if (!s_cat_done || !s_cat_req_mtx) return false;
-  s_arch_done = xSemaphoreCreateBinary(); s_arch_mtx = xSemaphoreCreateMutex();
+  s_lock = xSemaphoreCreateMutex();
+  if (!s_lock) return false;
+  if (!localCatalogInit()) return false;
+  s_arch_done = xSemaphoreCreateBinary();
+  s_arch_mtx = xSemaphoreCreateMutex();
   if (!s_arch_done || !s_arch_mtx) return false;
-  s_store = (LsStore*)heap_caps_malloc(sizeof(LsStore), MALLOC_CAP_SPIRAM); s_arch = (LsArchiveIndex*)heap_caps_malloc(sizeof(LsArchiveIndex), MALLOC_CAP_SPIRAM);
-  s_dev = (LsStorage*)heap_caps_malloc(sizeof(LsStorage), MALLOC_CAP_SPIRAM); if (!s_store || !s_arch || !s_dev) return false;
-  memset(s_store, 0, sizeof(LsStore)); memset(s_arch, 0, sizeof(LsArchiveIndex));
-  memset(s_dev, 0, sizeof(LsStorage)); return true;
+  s_store = (LsStore*)heap_caps_malloc(sizeof(LsStore), MALLOC_CAP_SPIRAM);
+  s_arch = (LsArchiveIndex*)heap_caps_malloc(sizeof(LsArchiveIndex), MALLOC_CAP_SPIRAM);
+  s_dev = (LsStorage*)heap_caps_malloc(sizeof(LsStorage), MALLOC_CAP_SPIRAM);
+  if (!s_store || !s_arch || !s_dev) return false;
+  memset(s_store, 0, sizeof(LsStore));
+  memset(s_arch, 0, sizeof(LsArchiveIndex));
+  memset(s_dev, 0, sizeof(LsStorage));
+  return true;
 }
 static void readCardInventoryId(char* out, size_t n) {
   out[0] = '\0';
@@ -168,155 +202,7 @@ static uint32_t readCardCount() {
   if (!p) return 0;
   return (uint32_t)strtoul(p + 9, nullptr, 10);
 }
-static const char* catalogPath(int slot) {
-  return slot == 0 ? LS_PATH_CATALOG_A : LS_PATH_CATALOG_B;
-}
-void localCatalogRefresh() {
-  s_cat_slot = -1;
-  s_cat_damaged = false;
-  memset(&s_cat_hdr, 0, sizeof(s_cat_hdr));
-  if (!s_io.file_read) return;
-  bool any = false;
-  for (int i = 0; i < 2; i++) {
-    if (s_io.file_exists && s_io.file_exists(s_io.ctx, catalogPath(i))) any = true;
-  }
-  for (int i = 0; i < 2; i++) {
-    uint8_t hdr[LS_CATALOG_HEADER_BYTES];
-    if (!s_io.file_read(s_io.ctx, catalogPath(i), 0, hdr, sizeof(hdr))) continue;
-    LsCatalogHdr h;
-    if (!lsCatalogParseHeader(hdr, &h)) continue;
-    if (s_cat_slot < 0 || h.build_time > s_cat_hdr.build_time) {
-      s_cat_slot = i;
-      s_cat_hdr = h;
-    }
-  }
-  if (s_cat_slot < 0 && any) s_cat_damaged = true;
-}
-LocalCatalogInfo localCatalogInfo() {
-  LocalCatalogInfo info = {};
-  if (s_cat_slot < 0) return info;
-  info.present = true;
-  info.entries = s_cat_hdr.entry_count;
-  info.pairs = s_cat_hdr.pair_count;
-  info.build_time = s_cat_hdr.build_time;
-  info.payload_crc = s_cat_hdr.payload_crc;
-  return info;
-}
-static void catalogFlushUpload() {
-  if (!s_cat_up_buflen || s_cat_up_failed) return;
-  if (!s_io.file_write(s_io.ctx, catalogPath(s_cat_up_slot), s_cat_up_woff,
-                       s_cat_up_buf, s_cat_up_buflen))
-    s_cat_up_failed = true;
-  s_cat_up_woff += s_cat_up_buflen;
-  s_cat_up_buflen = 0;
-}
-bool localCatalogUploadBegin(uint32_t total_len) {
-  (void)total_len;
-  if (!s_inited || !s_io.file_write) return false;
-  if (!s_cat_up_buf)
-    s_cat_up_buf = (uint8_t*)heap_caps_malloc(LS_CAT_UP_BUF_BYTES, MALLOC_CAP_SPIRAM);
-  if (!s_cat_up_buf) return false;
-  s_cat_up_active = true;
-  s_cat_up_hdr_ok = false;
-  s_cat_up_failed = false;
-  s_cat_up_recv = 0;
-  s_cat_up_fpos = 0;
-  s_cat_up_woff = 0;
-  s_cat_up_buflen = 0;
-  s_cat_up_crc = lsCrc32Begin();
-  s_cat_up_slot = (s_cat_slot == 0) ? 1 : 0;
-  return true;
-}
-static bool catalogUploadHeader() {
-  LsCatalogHdr h;
-  if (!lsCatalogParseHeader(s_cat_up_hdr, &h)) return false;
-  if (h.data_bytes > (uint32_t)LS_CATALOG_FILE_BYTES) return false;
-  s_cat_up_h = h;
-  return true;
-}
-static void catalogUploadData(const uint8_t* data, uint32_t len) {
-  while (len > 0 && s_cat_up_active && !s_cat_up_failed) {
-    if (!s_cat_up_hdr_ok) {
-      uint32_t take = LS_CATALOG_HEADER_BYTES - s_cat_up_recv;
-      if (take > len) take = len;
-      memcpy(s_cat_up_hdr + s_cat_up_recv, data, take);
-      s_cat_up_recv += take;
-      data += take;
-      len -= take;
-      if (s_cat_up_recv == LS_CATALOG_HEADER_BYTES) {
-        s_cat_up_hdr_ok = catalogUploadHeader();
-        if (!s_cat_up_hdr_ok) { s_cat_up_failed = true; return; }
-        s_cat_up_fpos = LS_CATALOG_HEADER_BYTES;
-      }
-      continue;
-    }
-    if (s_cat_up_fpos >= s_cat_up_h.data_bytes) { s_cat_up_recv += len; break; }
-    uint32_t take = len;
-    if (take > s_cat_up_h.data_bytes - s_cat_up_fpos) take = s_cat_up_h.data_bytes - s_cat_up_fpos;
-    s_cat_up_crc = lsCrc32Add(s_cat_up_crc, data, take);
-    uint32_t done = 0;
-    while (done < take) {
-      if (s_cat_up_buflen == 0) s_cat_up_woff = s_cat_up_fpos + done;
-      uint32_t room = LS_CAT_UP_BUF_BYTES - s_cat_up_buflen;
-      uint32_t n = take - done;
-      if (n > room) n = room;
-      memcpy(s_cat_up_buf + s_cat_up_buflen, data + done, n);
-      s_cat_up_buflen += n;
-      done += n;
-      if (s_cat_up_buflen == LS_CAT_UP_BUF_BYTES) catalogFlushUpload();
-    }
-    s_cat_up_fpos += take;
-    s_cat_up_recv += take;
-    data += take;
-    len -= take;
-  }
-}
-bool localCatalogUploadChunk(const uint8_t* data, uint32_t len) {
-  if (!s_cat_up_active) return false;
-  catalogUploadData(data, len);
-  return !s_cat_up_failed;
-}
-bool localCatalogUploadEnd(bool aborted) {
-  if (!s_cat_up_active) return false;
-  catalogFlushUpload();
-  s_cat_up_active = false;
-  s_cat_up_crc2 = lsCrc32End(s_cat_up_crc);
-  bool ok = !aborted && !s_cat_up_failed && s_cat_up_hdr_ok &&
-            s_cat_up_fpos >= s_cat_up_h.data_bytes &&
-            s_cat_up_woff == s_cat_up_h.data_bytes &&
-            s_cat_up_crc2 == s_cat_up_h.payload_crc;
-  if (ok) {
-    ok = s_io.file_write(s_io.ctx, catalogPath(s_cat_up_slot), 0,
-                         s_cat_up_hdr, LS_CATALOG_HEADER_BYTES);
-    if (ok) {
-      s_cat_slot = s_cat_up_slot;
-      s_cat_hdr = s_cat_up_h;
-      logSDf("Catalog: slot %u, %u entries, %u pairs, crc %08x",
-             (unsigned)s_cat_slot, (unsigned)s_cat_hdr.entry_count,
-             (unsigned)s_cat_hdr.pair_count, (unsigned)s_cat_hdr.payload_crc);
-    }
-  }
-  if (!ok) logSD("Catalog: upload rejected, previous catalog stays");
-  return ok;
-}
-static bool catHwRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
-  (void)ctx;
-  return localCatalogReadSync(off, buf, len);
-}
-bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
-  if (!s_cat_req_mtx || !s_cat_done || s_cat_slot < 0) return false;
-  if (xSemaphoreTake(s_cat_req_mtx, portMAX_DELAY) != pdTRUE) return false;
-  (void)xSemaphoreTake(s_cat_done, 0);   // drop a stale give
-  s_cat_req_off = off;
-  s_cat_req_len = len;
-  s_cat_req_dst = buf;
-  s_cat_req_res = 0;
-  s_cat_req = true;
-  (void)xSemaphoreTake(s_cat_done, portMAX_DELAY);
-  const bool ok = (s_cat_req_res == len);
-  xSemaphoreGive(s_cat_req_mtx);
-  return ok;
-}
+
 static uint8_t* s_exp_buf = nullptr;
 static uint32_t s_export_tried_ms = 0;
 static uint32_t s_stand_seen_seq = 0;
@@ -419,16 +305,6 @@ bool localStorageTestCorruptStands() {
   logSD("LS E LS-06 stands corrupted by test route");
   return lsArchiveTestCorruptStands(s_dev);
 }
-bool localStorageTestCorruptCatalog() {
-  if (!s_inited || !s_io.file_write || !s_io.file_exists) return false;
-  const int slot = s_cat_slot >= 0 ? s_cat_slot : 0;
-  if (!s_io.file_exists(s_io.ctx, catalogPath(slot))) return false;
-  uint8_t bad[8] = { 0 };
-  if (!s_io.file_write(s_io.ctx, catalogPath(slot), 0, bad, sizeof(bad))) return false;
-  localCatalogRefresh();
-  logSD("Catalog: header corrupted by test route");
-  return true;
-}
 LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size) {
   if (err && err_size) err[0] = '\0';
   if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
@@ -483,7 +359,7 @@ static LocalStorageState bootOwned(const char* id) {
   const LsStatus st = lsStorageBoot(&s_io, s_store, s_arch, cfg, s_dev);
   s_last_boot = (int)st;
   s_inited = (st == LS_OK);
-  s_cat_scanned = false;
+  localCatalogResetScan();
   if (st == LS_ERR_NO_CARD) logSD("LS E LS-02 card missing at start");
   else if (st == LS_ERR_CARD_BAD) logSD("LS E LS-03 card not readable");
   else if (st == LS_ERR_NO_STAND) logSD("LS E LS-06 no valid stand");
@@ -512,7 +388,7 @@ static void runActivate() {
   s_last_boot = (int)st;
   if (st != LS_OK) { s_inited = false; s_act_state = mapBootStatus(st); return; }
   s_inited = true;
-  s_cat_scanned = false;
+  localCatalogResetScan();
   prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
   s_act_state = LS_ACT_DONE;
 }
@@ -536,18 +412,6 @@ static bool doSetup() {
 }
 bool localStorageReady() { return s_inited; }
 void localStorageFileClose() { hwFileClose(); }
-int localStorageCatalogStatus() {
-  if (s_cat_slot >= 0) return 1;
-  return s_cat_damaged ? 2 : 0;
-}
-bool localStorageCatalogIo(LsCatalogIo* out) {
-  if (!out) return false;
-  out->ctx = nullptr; out->read = nullptr; out->size = 0;
-  if (s_cat_slot < 0 && !s_cat_damaged) return false;
-  out->read = catHwRead;
-  out->size = (uint32_t)LS_CATALOG_FILE_BYTES;
-  return true;
-}
 bool localStorageLoading() { return s_inited && s_dev && s_dev->loading; }
 LocalStorageState localStorageState() { return s_act_state; }
 uint32_t localStorageFoundCount() { return s_found_count; }
@@ -560,15 +424,7 @@ void localStorageRequestActivate() {
 void localStorageAdopt(bool yes) { s_act_req = yes ? 2 : 3; }
 void localStorageForgetId() { prefsRemoveKey(LS_NVS_INV_ID); }
 void localStorageTick() {
-  if (s_cat_req && s_io.file_read) {
-    const uint32_t off = s_cat_req_off, len = s_cat_req_len;
-    uint8_t* dst = s_cat_req_dst;
-    bool ok = s_cat_slot >= 0 &&
-              s_io.file_read(s_io.ctx, catalogPath(s_cat_slot), off, dst, len);
-    s_cat_req_res = ok ? len : 0;
-    s_cat_req = false;
-    xSemaphoreGive(s_cat_done);
-  }
+  localCatalogTick();
   if (s_arch_req) {
     if (s_arch_op == 4) {
       s_arch_status = (s_dev && lsStorageArchiveRead(s_dev, s_arch_id, *s_arch_rd_sp, *s_arch_rd_fil, *s_arch_rd_ven) == LS_OK) ? 200 : 500;
@@ -580,10 +436,7 @@ void localStorageTick() {
     s_arch_req = false;
     xSemaphoreGive(s_arch_done);
   }
-  if (s_inited && !s_cat_scanned) {
-    s_cat_scanned = true;
-    localCatalogRefresh();
-  }
+  localCatalogScanIfNeeded();
   if (s_act_req) {
     const uint8_t req = s_act_req;
     s_act_req = 0;
@@ -608,7 +461,7 @@ void localStorageTick() {
       const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
       const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
       s_inited = (st == LS_OK);
-      s_cat_scanned = false;
+      localCatalogResetScan();
       if (s_inited) prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
       s_import_old = nullptr;
       s_hist_count = 0;
@@ -774,13 +627,19 @@ bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out) {
   uint8_t buf[LS_HISTORY_EVENT_BYTES];
   if (!s_io.file_read(s_io.ctx, pth, slot * LS_HISTORY_EVENT_BYTES, buf, sizeof(buf))) return false;
   return lsHistoryDecode(buf, sizeof(buf), *out) == LS_OK;
-}static bool localArchiveReadSync(uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
+}
+
+static bool localArchiveReadSync(uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
   if (!s_arch_mtx || !s_arch_done) return false;
   xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
   (void)xSemaphoreTake(s_arch_done, 0);
-  s_arch_op = 4; s_arch_id = slot;
-  s_arch_rd_sp = sp; s_arch_rd_fil = fil; s_arch_rd_ven = ven;
-  s_arch_status = 500; s_arch_req = true;
+  s_arch_op = 4;
+  s_arch_id = slot;
+  s_arch_rd_sp = sp;
+  s_arch_rd_fil = fil;
+  s_arch_rd_ven = ven;
+  s_arch_status = 500;
+  s_arch_req = true;
   (void)xSemaphoreTake(s_arch_done, portMAX_DELAY);
   const bool ok = s_arch_status == 200;
   xSemaphoreGive(s_arch_mtx);
@@ -804,8 +663,12 @@ static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* s
   if (!s_arch_mtx || !s_arch_done) return false;
   xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
   (void)xSemaphoreTake(s_arch_done, 0);
-  s_arch_id = id; s_arch_op = op; s_arch_out = out; s_arch_out_size = n;
-  s_arch_status = 500; s_arch_req = true;
+  s_arch_id = id;
+  s_arch_op = op;
+  s_arch_out = out;
+  s_arch_out_size = n;
+  s_arch_status = 500;
+  s_arch_req = true;
   (void)xSemaphoreTake(s_arch_done, portMAX_DELAY);
   *status = s_arch_status;
   xSemaphoreGive(s_arch_mtx);
@@ -867,10 +730,7 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   }
   xSemaphoreTake(s_lock, portMAX_DELAY);
   LsCatalogIo cio = { nullptr, nullptr, 0 };
-  if (s_cat_slot >= 0 || s_cat_damaged) {
-    cio.read = catHwRead;
-    cio.size = (uint32_t)LS_CATALOG_FILE_BYTES;
-  }
+  (void)localStorageCatalogIo(&cio);
   char base[96];
   (void)localInventoryBaseUrl(base, sizeof(base));
   const bool is_measure = req.path && strstr(req.path, "/measure") != nullptr;
