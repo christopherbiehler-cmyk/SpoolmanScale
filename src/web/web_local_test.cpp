@@ -86,6 +86,12 @@ void localTestRoutes(WebServer& srv) {
     srv.send(202, "application/json", "{\"pending\":true}");
   });
 
+  srv.on("/api/local/test/corrupt_stands", HTTP_POST, [&srv]() {
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
+    const bool ok = localStorageTestCorruptStands();
+    srv.send(ok ? 200 : 404, "application/json", ok ? "{\"ok\":true}" : "{\"ok\":false}");
+  });
+
   srv.on("/api/local/test/corrupt_catalog", HTTP_POST, [&srv]() {
     if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
     const bool ok = localStorageTestCorruptCatalog();

@@ -456,8 +456,27 @@ def cmd_c3(args):
     lines.append("Katalog beschädigt (echter Header-Schaden): %s (HTTP %d, code %s)" % (
         "grün" if cat_ok else "rot", st, j.get("code")))
     all_ok = all_ok and cat_ok
-    lines += ["", "Hinweis: LS-04/05/06/18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
-              "Logzeile); die echte Störung am Kartenbus (LS-04/05/06) bleibt dem Gerätetest.", ""]
+    # Real LS-06: corrupt both stands, restart, boot must report LS_ERR_NO_STAND,
+    # then set up a fresh inventory again so the device is usable afterwards.
+    st6, _ = dev.post("/api/local/test/corrupt_stands")
+    boot_ok = False
+    if st6 == 200:
+        dev.post("/api/restart")
+        time.sleep(1.5)
+        wait_until(dev.reachable, 60, 0.2)
+        s6 = wait_until(lambda: (dev.status() or {}).get("boot") == 14, 10, 0.1)
+        boot_ok = bool(s6)
+        if boot_ok:
+            dev.post("/api/local/test/new")
+            time.sleep(1.5)
+            wait_ready(dev, 60)
+    lines.append("")
+    lines.append("Staende ungueltig (echter Schaden + Neustart): %s (boot %s, HTTP %d)" % (
+        "grün" if boot_ok else "rot", (dev.status() or {}).get("boot"), st6))
+    all_ok = all_ok and boot_ok
+    lines += ["", "Hinweis: LS-04/05/18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
+              "Logzeile); LS-11 und LS-06 werden echt ausgelöst; die echte Störung am Kartenbus "
+              "(LS-04/05) bleibt dem Gerätetest.", ""]
     report = "\n".join(lines)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(report + "\n")

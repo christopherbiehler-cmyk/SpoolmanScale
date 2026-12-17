@@ -441,6 +441,11 @@ static void maybeDailyExport(bool calm) {
   s_export_tried_ms = millis() ? millis() : 1;
   if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
 }
+bool localStorageTestCorruptStands() {
+  if (!s_inited || !s_io.file_write) return false;
+  logSD("LS E LS-06 stands corrupted by test route");
+  return lsArchiveTestCorruptStands(s_dev);
+}
 bool localStorageTestCorruptCatalog() {
   if (!s_inited || !s_io.file_write || !s_io.file_exists) return false;
   const int slot = s_cat_slot >= 0 ? s_cat_slot : 0;
@@ -506,6 +511,10 @@ static LocalStorageState bootOwned(const char* id) {
   s_last_boot = (int)st;
   s_inited = (st == LS_OK);
   s_cat_scanned = false;
+  if (st == LS_ERR_NO_CARD) logSD("LS E LS-02 card missing at start");
+  else if (st == LS_ERR_CARD_BAD) logSD("LS E LS-03 card not readable");
+  else if (st == LS_ERR_NO_STAND) logSD("LS E LS-06 no valid stand");
+  else if (st == LS_ERR_FORMAT_NEWER) logSD("LS E LS-12 firmware too old");
   return mapBootStatus(st);
 }
 static void runActivate() {
@@ -632,7 +641,6 @@ void localStorageTick() {
     calm = !tag_present && !webBrowserSeenWithin(LS_QUIET_MS) && !backendListBusy() &&
            displayQuietFor(LS_QUIET_MS);
   }
-  // behind a long verify.
   const uint32_t now = (uint32_t)millis();
   xSemaphoreTake(s_lock, portMAX_DELAY);
   lsStorageStep(s_dev, calm, now);
@@ -799,7 +807,6 @@ static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* s
 }
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status) {
   if (!s_inited || !s_dev || !s_lock || !status) return false;
-  // Archive operations touch the card: let the loop carry them out.
   if (req.method && req.path) {
     const bool single = !strncmp(req.path, "/api/v1/spool/", 14) && !strchr(req.path + 14, '/');
     if (single && strcmp(req.method, "PATCH") == 0) {
@@ -860,12 +867,8 @@ size_t localInventoryBaseUrl(char* out, size_t n) {
   snprintf(out, n, "http://%s", ip.toString().c_str());
   return strlen(out);
 }
-void localInventoryLock() {
-  if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
-}
-void localInventoryUnlock() {
-  if (s_lock) xSemaphoreGive(s_lock);
-}
+void localInventoryLock() { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
+void localInventoryUnlock() { if (s_lock) xSemaphoreGive(s_lock); }
 LsStore* localInventoryStore() { return (s_inited && s_dev) ? s_dev->store : nullptr; }
 LsStorage* localInventoryDev() { return s_inited ? s_dev : nullptr; }
 LsArchiveIndex* localInventoryArchive() { return (s_inited && s_dev) ? s_dev->archive : nullptr; }
@@ -956,7 +959,8 @@ int32_t localStorageWitnessSpoolId() {
 size_t localStorageTestJson(char* out, size_t n) {
   if (!out || n == 0) return 0;
   if (!s_inited || !s_dev || !s_lock) {
-    return (size_t)snprintf(out, n, "{\"inited\":false,\"pending\":%u}", (unsigned)s_pending);
+    return (size_t)snprintf(out, n, "{\"inited\":false,\"pending\":%u,\"boot\":%d}",
+                            (unsigned)s_pending, s_last_boot);
   }
   xSemaphoreTake(s_lock, portMAX_DELAY);
   const bool writing = s_dev->wr_phase != LS_WR_IDLE;

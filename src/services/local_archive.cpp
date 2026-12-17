@@ -162,3 +162,11 @@ bool lsArchiveReconcile(LsStorage* dev) {
   }
   return changed;
 }
+
+bool lsArchiveTestCorruptStands(LsStorage* dev) {
+  if (!dev || !dev->io || !dev->io->file_write) return false;
+  uint8_t bad[8] = { 0 };
+  const bool a = dev->io->file_write(dev->io->ctx, LS_PATH_STATE_A, 0, bad, sizeof(bad));
+  const bool b = dev->io->file_write(dev->io->ctx, LS_PATH_STATE_B, 0, bad, sizeof(bad));
+  return a && b;
+}

@@ -20,3 +20,4 @@ bool lsArchiveExportJson(void* dev, LsExportSink sink, void* sink_ctx);
 // power cut (active with newer rev_seq wins, else archive wins). True when
 // the store changed and a fresh stand should be written.
 bool lsArchiveReconcile(LsStorage* dev);
+bool lsArchiveTestCorruptStands(LsStorage* dev);

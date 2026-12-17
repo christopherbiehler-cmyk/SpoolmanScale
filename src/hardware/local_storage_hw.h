@@ -105,6 +105,7 @@ LocalStatusInfo localInventoryStatus();
 bool localInventorySetAck(uint32_t seq, const char* name);
 // Test build: corrupt the active catalog header to force LS-11.
 bool localStorageTestCorruptCatalog();
+bool localStorageTestCorruptStands();
 // Before an OTA update: write a fresh export slot and a fresh stand.
 void localInventoryPrepareOta();
 // Validates an export JSON and starts writing it as a new stand (P2 import).
