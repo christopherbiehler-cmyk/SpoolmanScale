@@ -730,24 +730,23 @@ static void histNoteSpoolPatch(const LsEntryView& view) {
     const uint16_t len = lsGetU16(p + pos + 2);
     pos += 4;
     if (pos + len > view.payload_len) break;
-    if (len == 4 && (fid == LS_FID_REMAINING_WEIGHT || fid == LS_FID_INITIAL_WEIGHT)) {
-      float after = 0.0f;
-      memcpy(&after, p + pos, 4);
-      float beforeV = 0.0f;
-      if (fid == LS_FID_REMAINING_WEIGHT) beforeV = before.remaining_weight;
-      else beforeV = before.initial_weight;
-      LsHistoryEvent e = {};
-      e.seq = view.seq;
-      e.time = nowt > 1000000000 ? (uint32_t)nowt : 0;
-      memcpy(e.ss_key, before.ss_key, LS_KEY_CHARS);
-      e.ss_key[LS_KEY_CHARS] = '\0';
-      e.source = s_cur_source;
-      e.kind = (fid == LS_FID_REMAINING_WEIGHT) ? LS_HIST_WEIGH : LS_HIST_CHANGE;
-      e.field_id = fid;
-      e.before = beforeV;
-      e.after = after;
-      histQueue(e);
-    }
+    float beforeV = 0.0f, afterV = 0.0f;
+    if (fid == LS_FID_REMAINING_WEIGHT) beforeV = before.remaining_weight;
+    else if (fid == LS_FID_INITIAL_WEIGHT) beforeV = before.initial_weight;
+    else if (fid == LS_FID_SPOOL_WEIGHT) beforeV = before.spool_weight;
+    if (len == 4 && (fid == LS_FID_REMAINING_WEIGHT || fid == LS_FID_INITIAL_WEIGHT || fid == LS_FID_SPOOL_WEIGHT))
+      memcpy(&afterV, p + pos, 4);
+    LsHistoryEvent e = {};
+    e.seq = view.seq;
+    e.time = nowt > 1000000000 ? (uint32_t)nowt : 0;
+    memcpy(e.ss_key, before.ss_key, LS_KEY_CHARS);
+    e.ss_key[LS_KEY_CHARS] = '\0';
+    e.source = s_cur_source;
+    e.kind = (fid == LS_FID_REMAINING_WEIGHT) ? LS_HIST_WEIGH : LS_HIST_CHANGE;
+    e.field_id = fid;
+    e.before = beforeV;
+    e.after = afterV;
+    histQueue(e);
     pos += len;
   }
 }
