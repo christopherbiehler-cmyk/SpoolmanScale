@@ -42,6 +42,8 @@ static char s_card_id[LS_INV_ID_CHARS + 1u] = "";
 #define LS_CAT_UP_BUF_BYTES 4096u
 static int s_cat_slot = -1;
 static bool s_cat_damaged = false;
+static volatile bool s_test_fail_write = false;
+static bool s_logged_card_fail = false;
 static volatile bool s_arch_req = false;
 static uint32_t s_arch_id = 0;
 static uint8_t s_arch_op = 0;  // 1 archive, 2 restore, 3 delete archived
@@ -144,6 +146,7 @@ static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, 
 }
 static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len) {
   (void)ctx;
+  if (s_test_fail_write) return false;
   File f = SD.open(path, "r+");
   if (!f) return false;
   const bool ok = f.seek(off) && f.write(buf, len) == (int)len;
@@ -441,6 +444,19 @@ static void maybeDailyExport(bool calm) {
   s_export_tried_ms = millis() ? millis() : 1;
   if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
 }
+bool localStorageTestFailWrite(bool on) {
+  s_test_fail_write = on;
+  if (!on && s_inited && s_dev && s_lock) {
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_dev->card_failed = 0;
+    s_dev->wr_failures = 0;
+    s_dev->wr_phase = LS_WR_IDLE;
+    s_logged_card_fail = false;
+    xSemaphoreGive(s_lock);
+  }
+  return true;
+}
+
 bool localStorageTestCorruptStands() {
   if (!s_inited || !s_io.file_write) return false;
   logSD("LS E LS-06 stands corrupted by test route");
@@ -645,6 +661,10 @@ void localStorageTick() {
   xSemaphoreTake(s_lock, portMAX_DELAY);
   lsStorageStep(s_dev, calm, now);
   const bool done = s_dev->wr_phase == LS_WR_IDLE && !s_dev->loading;
+  if (s_dev->card_failed && !s_logged_card_fail) {
+    s_logged_card_fail = true;
+    logSD("LS E LS-04 card writes failed");
+  }
   xSemaphoreGive(s_lock);
   if (done && s_test_calm) s_test_calm = false;
   if (done && s_dev && s_dev->last_stand_seq != s_stand_seen_seq &&
@@ -748,26 +768,6 @@ static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
   LsStatus st = lsStorageJournalAppend(s_dev, entry, len);
   if (st == LS_OK) st = lsStoreApplyEntry(s_dev->store, entry, len);
   return st == LS_OK;
-}
-bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx) {
-  (void)ctx;
-  const uint32_t total = localInventoryHistoryUsed() / LS_HISTORY_EVENT_BYTES;
-  bool first = true;
-  char item[288];
-  for (uint32_t i = 0; i < total; i++) {
-    LsHistoryEvent e;
-    if (!localInventoryHistoryRead(i, &e)) continue;
-    const int n = snprintf(item, sizeof(item),
-        "%s{\"seq\":%u,\"time\":%u,\"key\":\"%s\",\"source\":%u,"
-        "\"kind\":\"%s\",\"field_id\":%u,\"before\":%.2f,\"after\":%.2f}",
-        first ? "" : ",", (unsigned)e.seq, (unsigned)e.time, e.ss_key,
-        (unsigned)e.source, e.kind == LS_HIST_WEIGH ? "weigh" : "change",
-        (unsigned)e.field_id, (double)e.before, (double)e.after);
-    if (n <= 0 || (size_t)n >= sizeof(item)) continue;
-    if (!sink(sink_ctx, item, (size_t)n)) return false;
-    first = false;
-  }
-  return true;
 }
 static void histDrain() {
   if (!s_inited || !s_dev) return;

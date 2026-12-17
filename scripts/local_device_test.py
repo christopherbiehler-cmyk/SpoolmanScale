@@ -474,9 +474,29 @@ def cmd_c3(args):
     lines.append("Staende ungueltig (echter Schaden + Neustart): %s (boot %s, HTTP %d)" % (
         "grün" if boot_ok else "rot", (dev.status() or {}).get("boot"), st6))
     all_ok = all_ok and boot_ok
-    lines += ["", "Hinweis: LS-04/05/18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
-              "Logzeile); LS-11 und LS-06 werden echt ausgelöst; die echte Störung am Kartenbus "
-              "(LS-04/05) bleibt dem Gerätetest.", ""]
+    # Real LS-04: fail every card write, trigger a stand write three times.
+    stf, _ = dev.post("/api/local/test/fault_write", "1")
+    lw_ok = False
+    if stf == 200:
+        for _ in range(3):
+            dev.post("/api/local/test/state")
+            time.sleep(0.4)
+        s4 = wait_until(lambda: (dev.status() or {}).get("card_failed") == 1, 20, 0.2)
+        log_ok = False
+        stlog, logb = dev.request("GET", "/api/log?src=int")
+        if stlog == 200 and "LS E LS-04" in logb.decode("utf-8", "replace"):
+            log_ok = True
+        lw_ok = bool(s4) and log_ok
+        dev.post("/api/local/test/fault_write", "0")
+        dev.post("/api/local/test/state")
+        wait_ready(dev, 60)
+    lines.append("")
+    lines.append("Karte schreibt nicht (echter Schreibfehler + Standversuch): %s" % (
+        "grün" if lw_ok else "rot"))
+    all_ok = all_ok and lw_ok
+    lines += ["", "Hinweis: LS-05/18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
+              "Logzeile); LS-04, LS-06 und LS-11 werden echt ausgelöst; die echte Störung am "
+              "Kartenbus (LS-05) bleibt dem Gerätetest.", ""]
     report = "\n".join(lines)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(report + "\n")
