@@ -31,6 +31,11 @@ struct LsSpoolmanCtx {
   LsCatalogIo catalog;
   // Base address for the spool url field (P5 label QR links); null = none.
   const char* base_url;
+  // Archive access (local profile): resolve archived spools without card I/O
+  // in the worker. The device implements archive_read via the loop handshake.
+  int  (*archive_find_tag)(void* ctx, const char* uid);
+  int  (*archive_find_id)(void* ctx, uint32_t id);
+  bool (*archive_read)(void* ctx, uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven);
 };
 
 struct LsSpoolmanReq {

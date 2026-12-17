@@ -468,13 +468,18 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
     char uid[LS_TAG_UID_CHARS];
     if (!bodyStr(body, body_len, "uid", uid, sizeof(uid))) return err(&w, 422, "", "uid missing");
     const int slot = lsStoreFindSpoolByTag(ctx.store, uid);
+    int aidx = -1;
+    if (slot < 0 && ctx.archive_find_tag) aidx = ctx.archive_find_tag(ctx.store, uid);
     jwCh(&w, '{');
-    if (slot >= 0) {
-      LsSpoolRec s;
-      LsFilamentRec f;
-      LsVendorRec v;
-      (void)lsStoreGetSpool(ctx.store, slot, s);
-      lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+    if (slot >= 0 || aidx >= 0) {
+      LsSpoolRec s = {}; LsFilamentRec f = {}; LsVendorRec v = {};
+      if (slot >= 0) {
+        (void)lsStoreGetSpool(ctx.store, slot, s);
+        lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+      } else if (ctx.archive_read && !ctx.archive_read(ctx.store, (uint32_t)aidx, &s, &f, &v)) {
+        jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwRaw(&w, "null"); jwCh(&w, '}');
+        return 200;
+      }
       jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwU(&w, s.id); jwCh(&w, ',');
       jwStr(&w, "spool"); jwCh(&w, ':'); jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
     } else {
@@ -892,7 +897,17 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       return err(&w, 501, "", "not built");
     }
     // GET/PATCH /spool/{id}
-    const int slot = spoolSlotFor(ctx.store, id);
+    int slot = spoolSlotFor(ctx.store, id);
+    if (slot < 0 && get && ctx.archive_find_id && ctx.archive_read) {
+      const int aidx = ctx.archive_find_id(ctx.store, id);
+      if (aidx >= 0) {
+        LsSpoolRec asp = {}; LsFilamentRec af = {}; LsVendorRec av = {};
+        if (ctx.archive_read(ctx.store, (uint32_t)aidx, &asp, &af, &av)) {
+          jwSpool(&w, asp, af.id ? &af : nullptr, av.id ? &av : nullptr, ctx.base_url);
+          return 200;
+        }
+      }
+    }
     if (slot < 0) return err(&w, 404, "", "spool not found");
     LsSpoolRec s;
     (void)lsStoreGetSpool(ctx.store, slot, s);

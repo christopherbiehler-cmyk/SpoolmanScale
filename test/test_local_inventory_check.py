@@ -39,7 +39,7 @@ static int commitApply(void* ctx, const uint8_t* entry, size_t len) {
 }
 
 static LsCatalogIo g_cio = { nullptr, nullptr, 0 };
-static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio, nullptr };
+static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio, nullptr, nullptr, nullptr, nullptr };
 static uint8_t* g_cat = nullptr;
 static uint32_t g_cat_size = 0;
 

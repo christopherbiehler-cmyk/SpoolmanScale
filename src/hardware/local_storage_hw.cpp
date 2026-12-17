@@ -48,6 +48,9 @@ static volatile bool s_arch_req = false;
 static uint32_t s_arch_id = 0;
 static uint8_t s_arch_op = 0;  // 1 archive, 2 restore, 3 delete archived
 static char* s_arch_out = nullptr;
+static LsSpoolRec* s_arch_rd_sp = nullptr;
+static LsFilamentRec* s_arch_rd_fil = nullptr;
+static LsVendorRec* s_arch_rd_ven = nullptr;
 static size_t s_arch_out_size = 0;
 static int s_arch_status = 500;
 static SemaphoreHandle_t s_arch_done = nullptr;
@@ -65,8 +68,7 @@ static uint8_t s_err_head = 0;
 static uint8_t s_err_count = 0;
 static void noteErr(const char* code) {
   if (!code || !code[0]) return;
-  LocalErrEv& e = s_err_ring[s_err_head]; snprintf(e.code, sizeof(e.code), "%s", code); const time_t t = time(nullptr); e.at = t > 1000000000 ? (uint32_t)t : 0;
-  s_err_head = (uint8_t)((s_err_head + 1u) % 5u); if (s_err_count < 5) s_err_count++;
+  LocalErrEv& e = s_err_ring[s_err_head]; snprintf(e.code, sizeof(e.code), "%s", code); const time_t t = time(nullptr); e.at = t > 1000000000 ? (uint32_t)t : 0; s_err_head = (uint8_t)((s_err_head + 1u) % 5u); if (s_err_count < 5) s_err_count++;
 }
 static SemaphoreHandle_t s_cat_req_mtx = nullptr;
 static bool s_cat_up_active = false;
@@ -86,8 +88,7 @@ static bool hwFlashRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
   (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false; return esp_partition_read(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
 static bool hwFlashWrite(void* ctx, uint32_t off, const uint8_t* buf, uint32_t len) {
-  (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
-  return esp_partition_write(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
+  (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false; return esp_partition_write(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
 static bool hwFlashErase(void* ctx, uint32_t sector) {
   (void)ctx; if (!s_part || sector >= LS_FLASH_SECTORS) return false;
@@ -95,13 +96,10 @@ static bool hwFlashErase(void* ctx, uint32_t sector) {
                                    LS_FLASH_SECTOR_BYTES) == ESP_OK;
 }
 static bool hwDirEnsure(void* ctx, const char* path) {
-  (void)ctx;
-  if (SD.exists(path)) return true;
-  return SD.mkdir(path);
+  (void)ctx; if (SD.exists(path)) return true; return SD.mkdir(path);
 }
 static bool hwFileExists(void* ctx, const char* path) {
-  (void)ctx;
-  return SD.exists(path);
+  (void)ctx; return SD.exists(path);
 }
 static File s_cache;
 static char s_cache_path[64];
@@ -109,71 +107,41 @@ static bool s_cache_open = false;
 static File* hwFile(const char* path) {
   if (s_cache_open && strcmp(s_cache_path, path) == 0) return &s_cache;
   if (s_cache_open) { s_cache.close(); s_cache_open = false; }
-  s_cache = SD.open(path, "r+");
-  if (!s_cache) return nullptr;
-  snprintf(s_cache_path, sizeof(s_cache_path), "%s", path); s_cache_open = true;
-  return &s_cache;
+  s_cache = SD.open(path, "r+"); if (!s_cache) return nullptr; snprintf(s_cache_path, sizeof(s_cache_path), "%s", path); s_cache_open = true; return &s_cache;
 }
 static void hwFileClose() { if (s_cache_open) { s_cache.close(); s_cache_open = false; } }
 static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
-  (void)ctx;
-  if (SD.exists(path)) return false;
-  if (!s_dev) return false;
-  if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
-  File f = SD.open(path, FILE_WRITE);
-  if (!f) return false;
-  memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES);
-  uint32_t left = size;
-  bool ok = true;
+  (void)ctx; if (SD.exists(path)) return false; if (!s_dev) return false; if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
+  File f = SD.open(path, FILE_WRITE); if (!f) return false; memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES); uint32_t left = size; bool ok = true;
   while (left > 0) {
     const uint32_t n = left > LS_STATE_PIECE_BYTES ? LS_STATE_PIECE_BYTES : left;
     if (f.write(s_dev->load_buf, n) != n) { ok = false; break; }
     left -= n;
   }
-  f.close();
-  return ok;
+  f.close(); return ok;
 }
 static bool hwFileSize(void* ctx, const char* path, uint32_t* out) {
-  (void)ctx;
-  File* f = hwFile(path);
-  if (!f) return false;
-  if (out) *out = (uint32_t)f->size();
+  (void)ctx; File* f = hwFile(path); if (!f) return false; if (out) *out = (uint32_t)f->size();
   return true;
 }
 static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len) {
-  (void)ctx;
-  File* f = hwFile(path);
-  if (!f) return false;
+  (void)ctx; File* f = hwFile(path); if (!f) return false;
   return f->seek(off) && f->read(buf, len) == (int)len;
 }
 static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len) {
-  (void)ctx;
-  if (s_test_fail_write) return false;
-  File* f = hwFile(path);
-  if (!f) return false;
+  (void)ctx; if (s_test_fail_write) return false; File* f = hwFile(path); if (!f) return false;
   return f->seek(off) && f->write(buf, len) == (int)len;
 }
 static bool initIo() {
-  s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
-  if (!s_part) return false;
-  if (s_part->size < DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES) return false;
-  memset(&s_io, 0, sizeof(s_io));
-  s_io.flash_read = hwFlashRead;
-  s_io.flash_write = hwFlashWrite;
-  s_io.flash_erase = hwFlashErase;
-  s_io.dir_ensure = hwDirEnsure;
-  s_io.file_exists = hwFileExists;
-  s_io.file_create = hwFileCreate;
-  s_io.file_size = hwFileSize;
-  s_io.file_read = hwFileRead;
-  s_io.file_write = hwFileWrite;
-  s_io.card_present = sd_available;
+  s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL); if (!s_part) return false; if (s_part->size < DATA_LOCAL_BUFFER_OFFSET + DATA_LOCAL_BUFFER_BYTES) return false;
+  memset(&s_io, 0, sizeof(s_io)); s_io.flash_read = hwFlashRead; s_io.flash_write = hwFlashWrite; s_io.flash_erase = hwFlashErase;
+  s_io.dir_ensure = hwDirEnsure; s_io.file_exists = hwFileExists; s_io.file_create = hwFileCreate; s_io.file_size = hwFileSize;
+  s_io.file_read = hwFileRead; s_io.file_write = hwFileWrite; s_io.card_present = sd_available;
   return true;
 }
 static bool allocStorage() {
   if (s_store) return true;
-  s_lock = xSemaphoreCreateMutex();
-  if (!s_lock) return false;
+  s_lock = xSemaphoreCreateMutex(); if (!s_lock) return false;
   s_cat_done = xSemaphoreCreateBinary();
   s_cat_req_mtx = xSemaphoreCreateMutex();
   if (!s_cat_done || !s_cat_req_mtx) return false;
@@ -603,7 +571,13 @@ void localStorageTick() {
     xSemaphoreGive(s_cat_done);
   }
   if (s_arch_req) {
-    s_arch_status = lsArchiveOp(s_dev, s_arch_id, s_arch_op, s_arch_out, s_arch_out_size);
+    if (s_arch_op == 4) {
+      s_arch_status = (s_dev && lsStorageArchiveRead(s_dev, s_arch_id, *s_arch_rd_sp, *s_arch_rd_fil, *s_arch_rd_ven) == LS_OK) ? 200 : 500;
+    } else {
+      localInventoryLock();
+      s_arch_status = lsArchiveOp(s_dev, s_arch_id, s_arch_op, s_arch_out, s_arch_out_size);
+      localInventoryUnlock();
+    }
     s_arch_req = false;
     xSemaphoreGive(s_arch_done);
   }
@@ -801,7 +775,33 @@ bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out) {
   uint8_t buf[LS_HISTORY_EVENT_BYTES];
   if (!s_io.file_read(s_io.ctx, pth, slot * LS_HISTORY_EVENT_BYTES, buf, sizeof(buf))) return false;
   return lsHistoryDecode(buf, sizeof(buf), *out) == LS_OK;
-}static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* status) {
+}static bool localArchiveReadSync(uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
+  if (!s_arch_mtx || !s_arch_done) return false;
+  xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
+  (void)xSemaphoreTake(s_arch_done, 0);
+  s_arch_op = 4; s_arch_id = slot;
+  s_arch_rd_sp = sp; s_arch_rd_fil = fil; s_arch_rd_ven = ven;
+  s_arch_status = 500; s_arch_req = true;
+  (void)xSemaphoreTake(s_arch_done, portMAX_DELAY);
+  const bool ok = s_arch_status == 200;
+  xSemaphoreGive(s_arch_mtx);
+  return ok;
+}
+
+static int archFindTag(void* ctx, const char* uid) {
+  (void)ctx;
+  return (s_dev && s_dev->archive) ? lsArchiveFindByTag(s_dev->archive, uid) : -1;
+}
+static int archFindId(void* ctx, uint32_t id) {
+  (void)ctx;
+  return (s_dev && s_dev->archive) ? lsArchiveFindByNumber(s_dev->archive, id) : -1;
+}
+static bool archReadCb(void* ctx, uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
+  (void)ctx;
+  return localArchiveReadSync(slot, sp, fil, ven);
+}
+
+static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* status) {
   if (!s_arch_mtx || !s_arch_done) return false;
   xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
   (void)xSemaphoreTake(s_arch_done, 0);
@@ -878,7 +878,7 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   const uint8_t prev_source = s_cur_source;
   s_cur_source = is_measure ? LS_SOURCE_TAG : LS_SOURCE_WEB;
   LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr, cio,
-                        base[0] ? base : nullptr };
+                        base[0] ? base : nullptr, archFindTag, archFindId, archReadCb };
   const int code = lsSpoolmanHandle(ctx, req, out, out_size);
   s_cur_source = prev_source;
   if (code >= 400) {

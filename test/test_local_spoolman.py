@@ -53,7 +53,7 @@ int main() {
   assert(lsStoreAddSpool(&g_st, s) == LS_OK);
 
   LsCatalogIo cio = { nullptr, nullptr, 0 };
-  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio, nullptr };
+  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio, nullptr, nullptr, nullptr, nullptr };
   char out[2048];
 
   // health / info
