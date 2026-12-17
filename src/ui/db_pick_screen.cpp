@@ -1,14 +1,12 @@
 #include "ui/db_pick_screen.h"
-
 #include <Arduino.h>
 #include <lvgl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-
-// backend_api.h brings ArduinoJson, whose templates have a parameter T:
-// before lang.h, which defines T().
 #include "services/backend.h"
+#include "services/backend_profiles.h"
+#include "hardware/local_storage_hw.h"
 #include "services/backend_api.h"
 #include "services/filament_db.h"
 #include "app/app_state.h"
@@ -22,8 +20,6 @@
 #include "ui/copy_tagless.h"
 #include "ui/theme.h"
 #include "ui/ui_common.h"
-
-// A list longer than this is cut by colour family first.
 #define DBP_FAMILY_MIN_ROWS   20
 // From this many makers on, a letter shows its makers: a tile takes some 330
 // bytes of internal RAM, and SpoolmanDB's 86 did not fit (07.11.2026).
@@ -862,7 +858,11 @@ static void showLoadFailure(FdbJob job, int code) {
   const bool missing   = job == FDB_JOB_INDEX && (code == 404 || code == 405);
   const bool elsewhere = job == FDB_JOB_INDEX && code < 0 &&
                          strcmp(backendFdbBaseUrl(), backendBaseUrl()) != 0;
-  if (missing)        backendTextOnline(T(backendIsFilaMan() ? STR_DBPICK_FM_NO_PLUGIN : STR_DBPICK_NEEDS_NEWER),
+  if (missing && backendProfileIsLocal()) {
+    char base[96];
+    (void)localInventoryBaseUrl(base, sizeof(base));
+    snprintf(text, sizeof(text), T(STR_DBPICK_NO_CATALOG), base[0] ? base : "-");
+  } else if (missing) backendTextOnline(T(backendIsFilaMan() ? STR_DBPICK_FM_NO_PLUGIN : STR_DBPICK_NEEDS_NEWER),
                                         text, sizeof(text));
   else if (elsewhere) snprintf(text, sizeof(text), T(STR_DBPICK_SM_UNREACHABLE), backendFdbBaseUrl());
   else                snprintf(text, sizeof(text), T(STR_DBPICK_FAILED), code);

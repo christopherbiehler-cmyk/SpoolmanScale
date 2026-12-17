@@ -5189,6 +5189,9 @@ const char* const STRINGS[][3] = {
   { "Änderung",
     "Change",
     "Modification" },  // STR_W_INV_CHANGE
+  { "Katalog fehlt (LS-10):\n%s im Browser laden",
+    "Catalog missing (LS-10):\nload %s in the browser",
+    "Catalogue absent :\n%s (LS-10)" },  // STR_DBPICK_NO_CATALOG
 };
 
 StringID tagWriteResultString(uint8_t code) {
