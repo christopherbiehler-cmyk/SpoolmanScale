@@ -69,8 +69,72 @@ LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
   if (!json || !out_store) return LS_ERR_BAD_ARG;
   *out_store = nullptr;
   if (err && err_size) err[0] = '\0';
+  // Only the fields the import reads are kept: 400 active plus 2000 archived
+  // spools fit the PSRAM much better with the rest dropped at parse time.
+  JsonDocument filter;
+  filter["format_version"] = true;
+  filter["inventory_id"] = true;
+  {
+    JsonObject o = filter["vendors"].to<JsonArray>().add<JsonObject>();
+    o["id"] = true; o["name"] = true; o["empty_spool_weight"] = true; o["extra"] = true;
+  }
+  {
+    JsonObject o = filter["filaments"].to<JsonArray>().add<JsonObject>();
+    for (const char* k : { "id", "name", "material", "density", "diameter", "price",
+                           "weight", "spool_weight", "settings_extruder_temp", "settings_bed_temp",
+                           "color_hex", "multi_color_hexes", "multi_color_direction",
+                           "article_number", "external_id", "extra" }) o[k] = true;
+    o["vendor"]["id"] = true;
+  }
+  auto spoolFilter = [](JsonObject o, bool archive) {
+    for (const char* k : { "id", "remaining_weight", "initial_weight", "spool_weight",
+                           "registered", "first_used", "last_used", "archived", "location",
+                           "lot_nr", "extra", "tags" }) o[k] = true;
+    o["tags"][0]["uid"] = true;
+    o["tags"][0]["format"] = true;
+    o["filament"]["id"] = true;
+    if (archive) {
+      o["filament"]["name"] = true;
+      o["filament"]["material"] = true;
+      o["filament"]["density"] = true;
+      o["filament"]["diameter"] = true;
+      o["filament"]["weight"] = true;
+      o["filament"]["spool_weight"] = true;
+      o["filament"]["article_number"] = true;
+      o["filament"]["external_id"] = true;
+      o["filament"]["color_hex"] = true;
+      o["filament"]["multi_color_hexes"] = true;
+      o["filament"]["multi_color_direction"] = true;
+      o["filament"]["extra"] = true;
+      o["filament"]["vendor"]["id"] = true;
+      o["filament"]["vendor"]["name"] = true;
+      o["filament"]["vendor"]["empty_spool_weight"] = true;
+      o["filament"]["vendor"]["extra"] = true;
+    }
+  };
+  spoolFilter(filter["spools"].to<JsonArray>().add<JsonObject>(), false);
+  {
+    JsonObject o = filter["archive"].to<JsonArray>().add<JsonObject>();
+    for (const char* k : { "id", "remaining_weight", "initial_weight", "spool_weight",
+                           "registered", "first_used", "last_used", "archived", "location",
+                           "lot_nr", "extra", "tags" }) o[k] = true;
+    o["tags"][0]["uid"] = true;
+    o["tags"][0]["format"] = true;
+    o["filament"]["id"] = true;
+    for (const char* k : { "name", "material", "density", "diameter", "weight", "spool_weight",
+                           "article_number", "external_id", "color_hex", "multi_color_hexes",
+                           "multi_color_direction", "extra" }) o["filament"][k] = true;
+    o["filament"]["vendor"]["id"] = true;
+    o["filament"]["vendor"]["name"] = true;
+    o["filament"]["vendor"]["empty_spool_weight"] = true;
+    o["filament"]["vendor"]["extra"] = true;
+  }
+  {
+    JsonObject o = filter["field_definitions"].to<JsonArray>().add<JsonObject>();
+    for (const char* k : { "id", "target", "key", "name", "field_type", "default_value" }) o[k] = true;
+  }
   JsonDocument doc(&s_alloc);
-  if (deserializeJson(doc, json, len) != DeserializationError::Ok) {
+  if (deserializeJson(doc, json, len, DeserializationOption::Filter(filter)) != DeserializationError::Ok) {
     if (err && err_size) snprintf(err, err_size, "json");
     return LS_ERR_CORRUPT;
   }
