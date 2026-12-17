@@ -6,6 +6,7 @@
 #include <strings.h>
 
 #include "services/local_spoolman_json.h"
+#include "services/local_spoolman_query.h"
 
 // ------------------------------------------------------------
 //  Query / body helpers
@@ -121,7 +122,7 @@ static void urlDecode(const char* in, char* out, size_t n) {
 
 // An exact-match query value: decoded and with Spoolman's surrounding quotes
 // removed ("name=%22Bambu%20Lab%22"). False when the key is not in the query.
-static bool qExact(const char* query, const char* key, char* out, size_t n) {
+bool lsQueryExact(const char* query, const char* key, char* out, size_t n) {
   const char* raw = qsGet(query, key);
   if (!raw) return false;
   char dec[192];
@@ -182,7 +183,7 @@ static int deleteTarget(const LsSpoolmanCtx& ctx, uint8_t target, uint32_t id, J
   return 200;
 }
 
-static bool qAllowArchived(const char* query) {
+bool lsQueryAllowArchived(const char* query) {
   const char* v = qsGet(query, "allow_archived");
   return v && strcmp(v, "true") == 0;
 }
@@ -193,7 +194,7 @@ static bool qAllowArchived(const char* query) {
 
 static int spoolSlotFor(const LsStore* s, uint32_t id) { return lsStoreFindSpoolById(s, id); }
 
-static void lookupFilamentVendor(const LsStore* s, uint32_t filament_id, LsFilamentRec* f, LsVendorRec* v) {
+void lsLookupFilamentVendor(const LsStore* s, uint32_t filament_id, LsFilamentRec* f, LsVendorRec* v) {
   f->id = 0;
   v->id = 0;
   const int fs = lsStoreFindFilamentById(s, filament_id);
@@ -235,7 +236,7 @@ static int err(Jw* w, int status, const char* code, const char* msg) {
 //  Spool list (filters, sort, limit)
 // ------------------------------------------------------------
 
-static bool spoolHasTag(const LsSpoolRec& s, const char* uid) {
+bool lsSpoolHasTag(const LsSpoolRec& s, const char* uid) {
   uint8_t q[LS_UID_PACK_BYTES];
   const uint8_t qlen = lsUidPack(uid, q);
   if (!qlen) return false;
@@ -250,7 +251,7 @@ static bool spoolHasTag(const LsSpoolRec& s, const char* uid) {
 static void emitSpoolListed(const LsSpoolmanCtx& ctx, Jw& w, const LsSpoolRec& s, bool& first) {
   LsFilamentRec f;
   LsVendorRec v;
-  lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+  lsLookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
   if (!first) jwCh(&w, ',');
   first = false;
   jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
@@ -258,7 +259,7 @@ static void emitSpoolListed(const LsSpoolmanCtx& ctx, Jw& w, const LsSpoolRec& s
 
 // Copies a query value into a local buffer (qsGet() uses one shared buffer,
 // so a second call overwrites the first).
-static bool qsCopy(const char* query, const char* key, char* out, size_t n) {
+bool lsQueryCopy(const char* query, const char* key, char* out, size_t n) {
   const char* v = qsGet(query, key);
   if (!v) return false;
   snprintf(out, n, "%s", v);
@@ -266,15 +267,15 @@ static bool qsCopy(const char* query, const char* key, char* out, size_t n) {
 }
 
 static int spoolList(const LsSpoolmanCtx& ctx, const char* query, Jw& w) {
-  const bool arch = qAllowArchived(query);
+  const bool arch = lsQueryAllowArchived(query);
   char tag[80] = "";
-  const bool hasTag = qsCopy(query, "tag", tag, sizeof(tag));
+  const bool hasTag = lsQueryCopy(query, "tag", tag, sizeof(tag));
   char wantKey[LS_KEY_CHARS + 8] = "";
-  const bool hasKey = qExact(query, "extra.ss_key", wantKey, sizeof(wantKey));
+  const bool hasKey = lsQueryExact(query, "extra.ss_key", wantKey, sizeof(wantKey));
   char sort[16] = "";
-  (void)qsCopy(query, "sort", sort, sizeof(sort));
+  (void)lsQueryCopy(query, "sort", sort, sizeof(sort));
   char lim[16] = "";
-  const int limit = qsCopy(query, "limit", lim, sizeof(lim)) ? atoi(lim) : 0;
+  const int limit = lsQueryCopy(query, "limit", lim, sizeof(lim)) ? atoi(lim) : 0;
   const bool desc = strcmp(sort, "id:desc") == 0;
   jwCh(&w, '[');
   bool first = true;
@@ -287,7 +288,7 @@ static int spoolList(const LsSpoolmanCtx& ctx, const char* query, Jw& w) {
       LsSpoolRec s;
       if (lsStoreGetSpool(ctx.store, (int)i, s) != LS_OK) continue;
       if (!arch && s.archived) continue;
-      if (hasTag && !spoolHasTag(s, tag)) continue;
+      if (hasTag && !lsSpoolHasTag(s, tag)) continue;
       if (hasKey && strncmp(s.ss_key, wantKey, LS_KEY_CHARS) != 0) continue;
       if (!desc) {
         if (limit > 0 && emitted >= limit) break;
@@ -475,7 +476,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       LsSpoolRec s = {}; LsFilamentRec f = {}; LsVendorRec v = {};
       if (slot >= 0) {
         (void)lsStoreGetSpool(ctx.store, slot, s);
-        lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+        lsLookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
       } else if (ctx.archive_read && !ctx.archive_read(ctx.store, (uint32_t)aidx, &s, &f, &v)) {
         jwStr(&w, "matched_spool_id"); jwCh(&w, ':'); jwRaw(&w, "null"); jwCh(&w, '}');
         return 200;
@@ -493,7 +494,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
   if (!strcmp(path, "/api/v1/vendor")) {
     if (get) {
       char want[LS_VENDOR_NAME_MAX];
-      const bool byName = qExact(query, "name", want, sizeof(want));
+      const bool byName = lsQueryExact(query, "name", want, sizeof(want));
       jwCh(&w, '[');
       bool first = true;
       for (uint32_t i = 0; i < LS_MAX_VENDORS; i++) {
@@ -584,8 +585,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
   if (!strcmp(path, "/api/v1/filament")) {
     if (get) {
       char wantExt[LS_FIL_EXTID_MAX], wantArt[LS_FIL_ARTICLE_MAX];
-      const bool byExt = qExact(query, "external_id", wantExt, sizeof(wantExt));
-      const bool byArt = qExact(query, "article_number", wantArt, sizeof(wantArt));
+      const bool byExt = lsQueryExact(query, "external_id", wantExt, sizeof(wantExt));
+      const bool byArt = lsQueryExact(query, "article_number", wantArt, sizeof(wantArt));
       jwCh(&w, '[');
       bool first = true;
       for (uint32_t i = 0; i < LS_MAX_FILAMENTS; i++) {
@@ -736,7 +737,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
         if (cc) return cc;
       LsFilamentRec f;
       LsVendorRec v;
-      lookupFilamentVendor(ctx.store, filament_id, &f, &v);
+      lsLookupFilamentVendor(ctx.store, filament_id, &f, &v);
       jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
       return 201;
     }
@@ -797,7 +798,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       if (cc) return cc;
       LsFilamentRec f;
       LsVendorRec v;
-      lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+      lsLookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
       jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
       return 200;
     }
@@ -848,7 +849,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       if (cc) return cc;
         LsFilamentRec f;
         LsVendorRec v;
-        lookupFilamentVendor(ctx.store, after.filament_id, &f, &v);
+        lsLookupFilamentVendor(ctx.store, after.filament_id, &f, &v);
         jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
         return 200;
       }
@@ -913,7 +914,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
     (void)lsStoreGetSpool(ctx.store, slot, s);
     LsFilamentRec f;
     LsVendorRec v;
-    lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
+    lsLookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
     if (get) { jwSpool(&w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url); return 200; }
     if (del) return deleteTarget(ctx, LS_TYPE_SPOOL, id, w);
     if (patch) {

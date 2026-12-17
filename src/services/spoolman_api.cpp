@@ -2,6 +2,7 @@
 #include "app_config.h"
 #include "services/backend.h"
 #include "services/local_catalog.h"
+#include "services/local_spoolman_stream.h"
 #include "services/backend_profiles.h"
 #include "services/backend_http.h"
 #include "services/time_service.h"
@@ -47,6 +48,12 @@ static char* localBuf() {
   if (!s_local_buf) s_local_buf = (char*)heap_caps_malloc(LS_LOCAL_BUF_SIZE, MALLOC_CAP_SPIRAM);
   return s_local_buf;
 }
+
+// One active spool with its filament and vendor as JSON, streamed one entry at
+// a time (N-13). The three records total 1280 bytes and the field names plus
+// escaping headroom put the worst realistic case near 2 KB; 4 KB leaves margin.
+#define LS_LIST_CHUNK_BYTES 4096u
+static char s_list_chunk[LS_LIST_CHUNK_BYTES];
 
 static bool spoolmanIsLocal(const char* base_url) {
   return base_url && strncmp(base_url, BP_LOCAL_URL, sizeof(BP_LOCAL_URL) - 1) == 0;
@@ -126,6 +133,45 @@ class LocalCatalogStream : public Stream {
   bool fill() {
     if (done || !st) return false;
     const int r = lsCatalogListStep(st, &chunk, &chunk_len);
+    chunk_pos = 0;
+    if (r == 1) { done = true; return false; }
+    if (r != 0) { done = true; return false; }
+    return true;
+  }
+  int available() override {
+    int total = 0;
+    for (;;) {
+      if (chunk_pos < chunk_len) { total += (int)(chunk_len - chunk_pos); break; }
+      if (!fill()) break;
+    }
+    return total;
+  }
+  int read() override {
+    if (chunk_pos >= chunk_len && !fill()) return -1;
+    return (int)(uint8_t)chunk[chunk_pos++];
+  }
+  int peek() override {
+    if (chunk_pos >= chunk_len && !fill()) return -1;
+    return (int)(uint8_t)chunk[chunk_pos];
+  }
+  size_t write(uint8_t) override { return 0; }
+};
+
+// Pulls the active spool list piece by piece from the store (N-13).
+class LocalSpoolStream : public Stream {
+ public:
+  LsSpoolmanListStream* st = nullptr;
+  const char* chunk = nullptr;
+  size_t chunk_len = 0, chunk_pos = 0;
+  bool done = false;
+  ~LocalSpoolStream() { if (st) lsSpoolmanListEnd(st); }
+  bool begin(const LsSpoolmanCtx& ctx, const char* query, char* buf, size_t n) {
+    LsSpoolmanListBegin b = { &ctx, query, buf, n };
+    return lsSpoolmanListBegin(b, &st);
+  }
+  bool fill() {
+    if (done || !st) return false;
+    const int r = lsSpoolmanListStep(st, &chunk, &chunk_len);
     chunk_pos = 0;
     if (r == 1) { done = true; return false; }
     if (r != 0) { done = true; return false; }
@@ -276,6 +322,21 @@ static int getJson(const String& url, JsonDocument& doc, uint32_t timeout_ms,
   if (out_err) *out_err = DeserializationError::Ok;
 
   if (url.startsWith(BP_LOCAL_URL)) {
+    const char* p = url.c_str() + strlen(BP_LOCAL_URL);
+    const bool spool_list = !strncmp(p, "/api/v1/spool", 13) && (p[13] == '\0' || p[13] == '?');
+    if (spool_list) {
+      LsSpoolmanCtx ctx;
+      if (!localStorageSpoolmanCtx(&ctx)) return -1;
+      LocalSpoolStream lss;
+      if (!lss.begin(ctx, p[13] == '?' ? p + 14 : "", s_list_chunk, sizeof(s_list_chunk))) return -1;
+      localInventoryLock();
+      DeserializationError e = filter
+          ? deserializeJson(doc, lss, DeserializationOption::Filter(*filter))
+          : deserializeJson(doc, lss);
+      localInventoryUnlock();
+      if (out_err) *out_err = e;
+      return e ? -2 : 200;
+    }
     char* buf = localBuf();
     if (!buf) return -1;
     const int code = spoolmanLocal("GET", url, String(), buf, LS_LOCAL_BUF_SIZE);

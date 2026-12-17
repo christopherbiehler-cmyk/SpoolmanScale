@@ -11,6 +11,7 @@ from pathlib import Path
 root = Path(__file__).parents[1]
 source = r'''
 #include "services/local_spoolman.h"
+#include "services/local_spoolman_stream.h"
 #include "services/local_store_internal.h"
 #include <cassert>
 #include <cstdio>
@@ -83,6 +84,25 @@ int main() {
   assert(strstr(out, "\"id\":12") != nullptr);
   assert(call(ctx, "GET", "/api/v1/spool/999", nullptr, nullptr, out, sizeof(out)) == 404);
 
+  // streaming list equals the buffered list
+  {
+    char work[768];
+    LsSpoolmanListStream* ls = nullptr;
+    LsSpoolmanListBegin b = { &ctx, "allow_archived=false", work, sizeof(work) };
+    assert(lsSpoolmanListBegin(b, &ls));
+    char* dst = out; size_t used = 0;
+    for (;;) {
+      const char* d = nullptr; size_t l = 0;
+      const int r = lsSpoolmanListStep(ls, &d, &l);
+      if (r == 1) break;
+      assert(r == 0);
+      if (used + l < sizeof(out)) { memcpy(dst + used, d, l); used += l; }
+    }
+    lsSpoolmanListEnd(ls);
+    dst[used] = '\0';
+    assert(strstr(dst, "\"id\":12") != nullptr);
+  }
+
   // vendor / filament lists
   assert(call(ctx, "GET", "/api/v1/vendor", nullptr, nullptr, out, sizeof(out)) == 200);
   assert(strstr(out, "Bambu Lab") != nullptr);
@@ -117,6 +137,31 @@ int main() {
   assert(call(ctx, "POST", "/api/v1/spool/13/tag", nullptr, linkbody, out, sizeof(out)) == 409);
   assert(strstr(out, "spool_id") != nullptr);
   (void)other;
+
+  // streaming desc sort and limit match the buffered desc order
+  {
+    assert(call(ctx, "GET", "/api/v1/spool", "allow_archived=false&sort=id:desc", nullptr, out, sizeof(out)) == 200);
+    const char* id12 = strstr(out, "\"id\":12");
+    const char* id13 = strstr(out, "\"id\":13");
+    assert(id12 != nullptr && id13 != nullptr && id13 < id12);
+
+    char work[768];
+    LsSpoolmanListStream* ls = nullptr;
+    LsSpoolmanListBegin b = { &ctx, "allow_archived=false&sort=id:desc&limit=1", work, sizeof(work) };
+    assert(lsSpoolmanListBegin(b, &ls));
+    char* dst = out; size_t used = 0;
+    for (;;) {
+      const char* d = nullptr; size_t l = 0;
+      const int r = lsSpoolmanListStep(ls, &d, &l);
+      if (r == 1) break;
+      assert(r == 0);
+      if (used + l < sizeof(out)) { memcpy(dst + used, d, l); used += l; }
+    }
+    lsSpoolmanListEnd(ls);
+    dst[used] = '\0';
+    assert(strstr(dst, "\"id\":13") != nullptr);
+    assert(strstr(dst, "\"id\":12") == nullptr);
+  }
 
   // field definition create + list
   assert(call(ctx, "POST", "/api/v1/field/spool/ss_key", nullptr,
@@ -161,6 +206,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store.cpp"),
                     str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/local_spoolman.cpp"),
+                    str(root / "src/services/local_spoolman_stream.cpp"),
                     str(root / "src/services/local_spoolman_json.cpp"),
                     str(root / "src/services/local_catalog.cpp"),
                     str(root / "src/services/material_family.cpp"),

@@ -38,6 +38,8 @@ bool localStorageReady();
 // Catalog access for streaming: 0 none, 1 ok, 2 damaged; and the read I/O.
 int  localStorageCatalogStatus();
 bool localStorageCatalogIo(LsCatalogIo* out);
+// Fills the spoolman context (store, base url) for a streaming read.
+bool localStorageSpoolmanCtx(LsSpoolmanCtx* out);
 // Closes the cached card file handle (before removals, SD card changes).
 void localStorageFileClose();
 // True while the inventory is still loading from the card in the background.
