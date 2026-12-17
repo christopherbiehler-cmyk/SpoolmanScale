@@ -565,9 +565,7 @@ static bool doSetup() {
   if (s_inited && s_dev) return true;
   if (!allocStorage()) return false;
   if (!initIo()) return false;
-  if (esp_reset_reason() == ESP_RST_BROWNOUT) {
-    logSD("LS W reset_reason=brownout");
-  }
+  if (esp_reset_reason() == ESP_RST_BROWNOUT) { logSD("LS W reset_reason=brownout"); }
   LsStatus st;
   if (s_io.card_present && lsStorageCardHasInventory(&s_io)) {
     char id[LS_INV_ID_CHARS + 1u];
@@ -809,7 +807,19 @@ static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* s
   return true;
 }
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status) {
-  if (!s_inited || !s_dev || !s_lock || !status) return false;
+  if (!status) return false;
+  if (!s_inited) {
+    const char* code = "LS-14";
+    const char* msg = "storage not ready";
+    if (s_last_boot == LS_ERR_NO_CARD) { code = "LS-02"; msg = "card missing"; }
+    else if (s_last_boot == LS_ERR_CARD_BAD) { code = "LS-03"; msg = "card not readable"; }
+    else if (s_last_boot == LS_ERR_NO_STAND) { code = "LS-06"; msg = "no valid stand"; }
+    else if (s_last_boot == LS_ERR_FORMAT_NEWER) { code = "LS-12"; msg = "firmware too old"; }
+    snprintf(out, out_size, "{\"message\":\"%s\",\"code\":\"%s\"}", msg, code);
+    *status = 503;
+    return true;
+  }
+  if (!s_dev || !s_lock) return false;
   if (req.method && req.path) {
     const bool single = !strncmp(req.path, "/api/v1/spool/", 14) && !strchr(req.path + 14, '/');
     if (single && strcmp(req.method, "PATCH") == 0) {
@@ -829,6 +839,12 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     }
   }
   xSemaphoreTake(s_lock, portMAX_DELAY);
+  if (s_dev->loading) {
+    xSemaphoreGive(s_lock);
+    snprintf(out, out_size, "{\"message\":\"loading\",\"code\":\"LS-20\"}");
+    *status = 503;
+    return true;
+  }
   LsCatalogIo cio = { nullptr, nullptr, 0 };
   if (s_cat_slot >= 0 || s_cat_damaged) {
     cio.read = catHwRead;
