@@ -369,6 +369,7 @@ static uint8_t s_hist_head = 0;
 static uint8_t s_hist_count = 0;
 static uint8_t s_cur_source = LS_SOURCE_WEB;
 static void histDrain();
+static bool s_load_was = false;
 struct ExpFileSink {
   File* f;
   uint32_t written;
@@ -382,8 +383,6 @@ static bool expFileSink(void* ctx, const char* data, size_t len) {
   s->written += (uint32_t)len;
   return true;
 }
-// Writes the export into a slot file (fixed size, rest spaces) and notes it.
-// Runs on the loop task; the caller holds no lock.
 static bool exportSlotNow() {
   if (!s_inited || !s_dev || !s_lock) return false;
   if (!s_exp_buf) s_exp_buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
@@ -403,7 +402,6 @@ static bool exportSlotNow() {
   LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink, localExportHistory, nullptr, lsArchiveExportJson, s_dev };
   const bool ok = st && lsExportWrite(st, eo);
   xSemaphoreGive(s_lock);
-  // Pad the rest with spaces: valid JSON whitespace.
   memset(s_exp_buf, ' ', 4096);
   while (sink.ok && sink.written < (uint32_t)LS_EXPORT_SLOT_BYTES) {
     uint32_t n = (uint32_t)LS_EXPORT_SLOT_BYTES - sink.written;
@@ -450,7 +448,6 @@ bool localStorageTestCorruptCatalog() {
   uint8_t bad[8] = { 0 };
   if (!s_io.file_write(s_io.ctx, catalogPath(slot), 0, bad, sizeof(bad))) return false;
   localCatalogRefresh();
-
   logSD("Catalog: header corrupted by test route");
   return true;
 }
@@ -503,8 +500,6 @@ static LocalStorageState mapBootStatus(LsStatus st) {
   if (st == LS_ERR_NO_CARD) return LS_ACT_NO_CARD;
   return LS_ACT_ERROR;
 }
-// Boots the card's inventory under the id kept in NVS (or, when adopting,
-// under the id found on the card).
 static LocalStorageState bootOwned(const char* id) {
   LsBootCfg cfg = { id, (uint32_t)millis() };
   const LsStatus st = lsStorageBoot(&s_io, s_store, s_arch, cfg, s_dev);
@@ -513,7 +508,6 @@ static LocalStorageState bootOwned(const char* id) {
   s_cat_scanned = false;
   return mapBootStatus(st);
 }
-// The activation step, run from the loop (tick), never from an event handler.
 static void runActivate() {
   if (!sd_available) { s_act_state = LS_ACT_NO_CARD; return; }
   if (s_inited && s_dev) { s_act_state = LS_ACT_DONE; return; }
@@ -572,7 +566,6 @@ void localStorageRequestActivate() {
 void localStorageAdopt(bool yes) { s_act_req = yes ? 2 : 3; }
 void localStorageForgetId() { prefsRemoveKey(LS_NVS_INV_ID); }
 void localStorageTick() {
-  // Catalog block request from a worker: the card read runs here, on the loop.
   if (s_cat_req && s_io.file_read) {
     const uint32_t off = s_cat_req_off, len = s_cat_req_len;
     uint8_t* dst = s_cat_req_dst;
@@ -611,7 +604,6 @@ void localStorageTick() {
   }
   if (s_pending == 3) {
     s_pending = 0;
-    // Test build: a brand new inventory even when the card already carries one.
     if (allocStorage() && initIo()) {
       const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
       const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
@@ -640,9 +632,6 @@ void localStorageTick() {
     calm = !tag_present && !webBrowserSeenWithin(LS_QUIET_MS) && !backendListBusy() &&
            displayQuietFor(LS_QUIET_MS);
   }
-  // One step may carry out card I/O (a 4 KB stand piece, a verify read).
-  // A worker calling localStorageAppendEntry() briefly waits for the lock
-  // then; keep this critical section short in P3 so append never stalls
   // behind a long verify.
   const uint32_t now = (uint32_t)millis();
   xSemaphoreTake(s_lock, portMAX_DELAY);
@@ -663,6 +652,14 @@ void localStorageTick() {
   }
   if (done) maybeDailyExport(calm);
   histDrain();
+  if (s_dev && s_dev->loading) s_load_was = true;
+  else if (s_load_was && s_dev) {
+    s_load_was = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    const bool changed = lsArchiveReconcile(s_dev);
+    if (changed) { s_dev->force_write = 1; logSD("Archive: duplicate after power cut resolved"); }
+    xSemaphoreGive(s_lock);
+  }
 }
 bool localStorageSleepReady() {
   if (s_pending) return false;

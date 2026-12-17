@@ -16,3 +16,7 @@ bool lsBodyArchived(const uint8_t* body, size_t len, bool* want);
 int lsArchiveOp(LsStorage* dev, uint32_t id, uint8_t op, char* out, size_t n);
 // Export callback: comma separated archived spool objects.
 bool lsArchiveExportJson(void* dev, LsExportSink sink, void* sink_ctx);
+// After loading: resolves duplicates between active store and archive after a
+// power cut (active with newer rev_seq wins, else archive wins). True when
+// the store changed and a fresh stand should be written.
+bool lsArchiveReconcile(LsStorage* dev);

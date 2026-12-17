@@ -91,6 +91,7 @@ static int restoreOne(LsStorage* dev, uint32_t id, char* out, size_t n) {
   }
   uint8_t srec[LS_SPOOL_RECORD_BYTES];
   sp.archived = 0;
+  sp.rev_seq = dev->store->seq + 1u;
   if (lsSpoolEncode(sp, srec, sizeof(srec)) != LS_OK)
     return archErr(out, n, 500, "LS-14", "restore encode");
   if (!appendEntry(dev, LS_ENTRY_NEW_SPOOL, srec, sizeof(srec)))
@@ -137,4 +138,27 @@ bool lsArchiveExportJson(void* devp, LsExportSink sink, void* sink_ctx) {
   }
   free(buf);
   return ok;
+}
+
+bool lsArchiveReconcile(LsStorage* dev) {
+  if (!dev || !dev->store || !dev->archive) return false;
+  LsArchiveIndex* arch = dev->archive;
+  LsStore* store = dev->store;
+  bool changed = false;
+  for (uint32_t i = 0; i < arch->count; ) {
+    const LsArchiveIndexEntry& ae = arch->entries[i];
+    const int slot = lsStoreFindSpoolById(store, ae.spool_id);
+    if (slot < 0) { i++; continue; }
+    LsSpoolRec sp;
+    if (lsStoreGetSpool(store, slot, sp) != LS_OK) { i++; continue; }
+    if (sp.rev_seq > ae.rev_seq) {
+      if (lsStorageArchiveRemove(dev, i) == LS_OK) { changed = true; continue; }
+      i++;
+    } else {
+      (void)lsStoreUnslotSpool(store, ae.spool_id);
+      changed = true;
+      i++;
+    }
+  }
+  return changed;
 }
