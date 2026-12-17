@@ -522,6 +522,7 @@ void buildBackendScreen() {
     addOnlineRows(scr_backend);
     return;
   }
+  if (backendProfileIsLocal()) return;   // no server address to show
   addAddressRow(scr_backend);
 
   // --- Spoolman only settings ------------------------------------

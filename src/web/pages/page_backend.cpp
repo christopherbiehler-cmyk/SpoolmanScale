@@ -155,7 +155,7 @@ static String body() {
   h += F("</h2>");
   if (online) {
     h += F("<span class='msg' id='hs-s'></span>");
-  } else {
+  } else if (!backendProfileIsLocal()) {
   h += F("<div class='field'><label>");
   h += T(STR_W_HOST_LABEL);
   h += F(" &middot; ");

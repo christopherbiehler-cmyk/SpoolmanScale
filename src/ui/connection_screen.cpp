@@ -8,6 +8,7 @@
 
 #include "hardware/sd_logger.h"
 #include "services/backend.h"
+#include "services/backend_profiles.h"
 #include "services/ble_service.h"
 #include "lang.h"
 #include "theme.h"
@@ -130,10 +131,14 @@ void buildConnectionScreen() {
     // Shows which backend is active and where it lives, so the user does
     // not have to open the screen to find out.
     char buf_sub[80];
-    const char *host = backendHost();
-    snprintf(buf_sub, sizeof(buf_sub), "%s  %s",
-      backendName(),
-      (host && host[0]) ? host : T(STR_BTN_WIFI_NONE));
+    if (backendProfileIsLocal())
+      snprintf(buf_sub, sizeof(buf_sub), "%s", backendName());
+    else {
+      const char *host = backendHost();
+      snprintf(buf_sub, sizeof(buf_sub), "%s  %s",
+        backendName(),
+        (host && host[0]) ? host : T(STR_BTN_WIFI_NONE));
+    }
     lv_obj_t *sub = lv_label_create(btn_sp);
     lv_label_set_text(sub, buf_sub);
     lv_obj_set_style_text_color(sub, lv_color_hex(UI_COL_CAPTION), 0);
