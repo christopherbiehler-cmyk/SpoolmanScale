@@ -72,6 +72,23 @@ int main(int argc, char** argv) {
   int st;
   if (strcmp(argv[1], "index") == 0) {
     st = lsCatalogIndexJson(io, out, sizeof(out));
+  } else if (strcmp(argv[1], "indexstream") == 0) {
+    static char work[512];
+    LsCatalogIndexStream* ss = nullptr;
+    LsCatalogIndexBegin beg = { &io, work, sizeof(work) };
+    if (!lsCatalogIndexBegin(beg, &ss)) return 1;
+    size_t p = 0;
+    for (;;) {
+      const char* d = nullptr; size_t l = 0;
+      const int r = lsCatalogIndexStep(ss, &d, &l);
+      if (r == 1) break;
+      if (r != 0) return 1;
+      if (p + l < sizeof(out)) { memcpy(out + p, d, l); p += l; }
+    }
+    lsCatalogIndexEnd(ss);
+    out[p] = '\0';
+    puts(out);
+    return 0;
   } else if (strcmp(argv[1], "list") == 0 && argc >= 5) {
     st = lsCatalogListJson(io, argv[3], argv[4], out, sizeof(out));
   } else if (strcmp(argv[1], "stream") == 0 && argc >= 5) {
@@ -142,6 +159,10 @@ with tempfile.TemporaryDirectory() as tmp:
     assert by_maker["Polymaker"]["count"] == 2
     mats = {m["name"]: m["count"] for m in by_maker["Polymaker"]["materials"]}
     assert mats == {"PETG": 1, "PLA": 1}, mats
+
+    out = subprocess.run([str(binary), "indexstream", str(catalog)], check=True,
+                         capture_output=True, text=True).stdout
+    assert json.loads(out) == index, "index stream differs from buffered index"
 
     out = subprocess.run([str(binary), "list", str(catalog), "Polymaker", "PLA"],
                          check=True, capture_output=True, text=True).stdout

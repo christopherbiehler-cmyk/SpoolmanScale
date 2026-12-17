@@ -394,3 +394,89 @@ int lsCatalogListStep(LsCatalogListStream* s, const char** data, size_t* len) {
 }
 
 void lsCatalogListEnd(LsCatalogListStream* s) { free(s); }
+
+// ------------------------------------------------------------
+//  Streaming maker/material index (N-13): one pair per step.
+// ------------------------------------------------------------
+
+struct LsCatalogIndexStream {
+  const LsCatalogIo* io;
+  LsCatalogHdr h;
+  CatReader r;
+  uint32_t pair_i;
+  char cur[32];
+  uint32_t maker_total;
+  bool first_maker, first_mat;
+  uint8_t phase;  // 0 "[", 1 pairs, 2 done
+  char* buf;
+  size_t buf_size;
+};
+
+bool lsCatalogIndexBegin(const LsCatalogIndexBegin& in, LsCatalogIndexStream** out) {
+  if (!in.io || !in.io->read || in.io->size < LS_CATALOG_HEADER_BYTES ||
+      !out || !in.buf || in.buf_size < 512) return false;
+  LsCatalogHdr h;
+  if (!catReadHeader(*in.io, &h)) return false;
+  LsCatalogIndexStream* s = (LsCatalogIndexStream*)malloc(sizeof(LsCatalogIndexStream));
+  if (!s) return false;
+  memset(s, 0, sizeof(*s));
+  s->io = in.io;
+  s->h = h;
+  catReaderInit(&s->r, in.io, LS_CATALOG_HEADER_BYTES, h.entries_offset);
+  s->first_maker = true;
+  s->first_mat = true;
+  s->buf = in.buf;
+  s->buf_size = in.buf_size;
+  *out = s;
+  return true;
+}
+
+int lsCatalogIndexStep(LsCatalogIndexStream* s, const char** data, size_t* len) {
+  if (!s) return 1;
+  if (s->phase == 0) { s->phase = 1; *data = "["; *len = 1; return 0; }
+  if (s->phase == 1) {
+    if (s->pair_i >= s->h.pair_count) {
+      s->phase = 2;
+      Jw w;
+      jwInit(&w, s->buf, s->buf_size);
+      if (s->cur[0]) emitMakerClose(&w, s->cur, s->maker_total);
+      jwCh(&w, ']');
+      if (!w.ok) return 2;
+      *data = s->buf;
+      *len = w.pos;
+      return 0;
+    }
+    uint8_t rec[LS_CATALOG_PAIR_BYTES];
+    if (!catRead(&s->r, rec, sizeof(rec))) { s->phase = 2; return 2; }
+    char maker[32], material[17];
+    const size_t mn = boundedLen((const char*)rec, LS_CATALOG_MAKER_MAX);
+    memcpy(maker, rec, mn); maker[mn] = '\0';
+    const size_t matn = boundedLen((const char*)rec + 32, LS_CATALOG_MATERIAL_MAX);
+    memcpy(material, rec + 32, matn); material[matn] = '\0';
+    const uint32_t count = rdU32(rec + 52);
+    s->pair_i++;
+    Jw w;
+    jwInit(&w, s->buf, s->buf_size);
+    if (s->cur[0] == '\0' || strcasecmp(s->cur, maker) != 0) {
+      if (s->cur[0]) emitMakerClose(&w, s->cur, s->maker_total);
+      emitMakerOpen(&w, &s->first_maker);
+      snprintf(s->cur, sizeof(s->cur), "%s", maker);
+      s->maker_total = 0;
+      s->first_mat = true;
+    }
+    if (!s->first_mat) jwCh(&w, ',');
+    s->first_mat = false;
+    jwCh(&w, '{');
+    jwStr(&w, "name"); jwCh(&w, ':'); jwStr(&w, material); jwCh(&w, ',');
+    jwStr(&w, "count"); jwCh(&w, ':'); jwU(&w, count);
+    jwCh(&w, '}');
+    s->maker_total += count;
+    if (!w.ok) { s->phase = 2; return 2; }
+    *data = s->buf;
+    *len = w.pos;
+    return 0;
+  }
+  return 1;
+}
+
+void lsCatalogIndexEnd(LsCatalogIndexStream* s) { free(s); }

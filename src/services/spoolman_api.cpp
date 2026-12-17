@@ -2,7 +2,9 @@
 #include "app_config.h"
 #include "services/backend.h"
 #include "services/local_catalog.h"
+#include "services/local_list_stream.h"
 #include "services/local_spoolman_stream.h"
+#include "services/local_weiche_streams.h"
 #include "services/backend_profiles.h"
 #include "services/backend_http.h"
 #include "services/time_service.h"
@@ -37,10 +39,11 @@ static bool hasBaseUrl(const char* base_url) {
 }
 
 // The local profile weiche: requests to BP_LOCAL_URL are answered by the
-// on-scale Spoolman emulator instead of HTTP. The response buffer lives in
-// PSRAM: 384 KB holds a full list of 400 spools with embedded filament and
-// vendor (a picker answer of 50 spools is far below it).
-#define LS_LOCAL_BUF_SIZE 393216u
+// on-scale Spoolman emulator instead of HTTP. Every list (spool, filament,
+// vendor, location, catalog index and entries) is streamed in pieces now, so
+// this buffer only has to hold one record plus its nested filament and vendor
+// (N-13, C-10: about 16 KB). Allocated in PSRAM.
+#define LS_LOCAL_BUF_SIZE 16384u
 
 static char* s_local_buf = nullptr;
 
@@ -78,123 +81,6 @@ static int spoolmanLocal(const char* method, const String& url, const String& bo
   if (!localStorageHandle(req, out, out_size, &status)) status = 500;
   return status;
 }
-
-// A minimal Stream over the emulator answer, so spoolmanGetStreamed() can
-// feed the same body reader it feeds over HTTP.
-class SpoolmanMemStream : public Stream {
- public:
-  const char* data;
-  size_t len;
-  size_t pos;
-  int available() override { return (int)(len - pos); }
-  int read() override { return pos < len ? (int)(uint8_t)data[pos++] : -1; }
-  int peek() override { return pos < len ? (int)(uint8_t)data[pos] : -1; }
-  size_t write(uint8_t) override { return 0; }
-};
-
-// Percent-decodes the value of key in the query part of path ("" when absent).
-static String queryVal(const String& path, const char* key) {
-  const int q = path.indexOf('?');
-  if (q < 0) return String();
-  const String query = path.substring(q + 1);
-  const int k = query.indexOf(String(key) + "=");
-  if (k < 0) return String();
-  const int v = k + (int)strlen(key) + 1;
-  const int amp = query.indexOf('&', v);
-  const String raw = amp < 0 ? query.substring(v) : query.substring(v, amp);
-  String out;
-  out.reserve(raw.length());
-  for (size_t i = 0; i < raw.length(); i++) {
-    const char c = raw[i];
-    if (c == '%' && i + 2 < raw.length()) {
-      char hx[3] = { raw[i + 1], raw[i + 2], 0 };
-      out += (char)strtol(hx, nullptr, 16);
-      i += 2;
-    } else if (c == '+') out += ' ';
-    else out += c;
-  }
-  return out;
-}
-
-// Pulls the catalog list piece by piece from the loop via the handshake, so a
-// large maker/material list never needs the big PSRAM buffer (N-13, C-10).
-class LocalCatalogStream : public Stream {
- public:
-  LsCatalogListStream* st = nullptr;
-  const char* chunk = nullptr;
-  size_t chunk_len = 0, chunk_pos = 0;
-  bool done = false;
-  ~LocalCatalogStream() { if (st) lsCatalogListEnd(st); }
-  bool begin(const LsCatalogIo& io, const char* maker, const char* material,
-             char* buf, size_t n) {
-    LsCatalogListBegin b = { &io, maker, material, buf, n };
-    return lsCatalogListBegin(b, &st);
-  }
-  bool fill() {
-    if (done || !st) return false;
-    const int r = lsCatalogListStep(st, &chunk, &chunk_len);
-    chunk_pos = 0;
-    if (r == 1) { done = true; return false; }
-    if (r != 0) { done = true; return false; }
-    return true;
-  }
-  int available() override {
-    int total = 0;
-    for (;;) {
-      if (chunk_pos < chunk_len) { total += (int)(chunk_len - chunk_pos); break; }
-      if (!fill()) break;
-    }
-    return total;
-  }
-  int read() override {
-    if (chunk_pos >= chunk_len && !fill()) return -1;
-    return (int)(uint8_t)chunk[chunk_pos++];
-  }
-  int peek() override {
-    if (chunk_pos >= chunk_len && !fill()) return -1;
-    return (int)(uint8_t)chunk[chunk_pos];
-  }
-  size_t write(uint8_t) override { return 0; }
-};
-
-// Pulls the active spool list piece by piece from the store (N-13).
-class LocalSpoolStream : public Stream {
- public:
-  LsSpoolmanListStream* st = nullptr;
-  const char* chunk = nullptr;
-  size_t chunk_len = 0, chunk_pos = 0;
-  bool done = false;
-  ~LocalSpoolStream() { if (st) lsSpoolmanListEnd(st); }
-  bool begin(const LsSpoolmanCtx& ctx, const char* query, char* buf, size_t n) {
-    LsSpoolmanListBegin b = { &ctx, query, buf, n };
-    return lsSpoolmanListBegin(b, &st);
-  }
-  bool fill() {
-    if (done || !st) return false;
-    const int r = lsSpoolmanListStep(st, &chunk, &chunk_len);
-    chunk_pos = 0;
-    if (r == 1) { done = true; return false; }
-    if (r != 0) { done = true; return false; }
-    return true;
-  }
-  int available() override {
-    int total = 0;
-    for (;;) {
-      if (chunk_pos < chunk_len) { total += (int)(chunk_len - chunk_pos); break; }
-      if (!fill()) break;
-    }
-    return total;
-  }
-  int read() override {
-    if (chunk_pos >= chunk_len && !fill()) return -1;
-    return (int)(uint8_t)chunk[chunk_pos++];
-  }
-  int peek() override {
-    if (chunk_pos >= chunk_len && !fill()) return -1;
-    return (int)(uint8_t)chunk[chunk_pos];
-  }
-  size_t write(uint8_t) override { return 0; }
-};
 
 // Every request to Spoolman starts here, so the access the user set up goes
 // out with each of them. Only in Spoolman mode: BamBuddy reaches the Spoolman
@@ -323,16 +209,53 @@ static int getJson(const String& url, JsonDocument& doc, uint32_t timeout_ms,
 
   if (url.startsWith(BP_LOCAL_URL)) {
     const char* p = url.c_str() + strlen(BP_LOCAL_URL);
-    const bool spool_list = !strncmp(p, "/api/v1/spool", 13) && (p[13] == '\0' || p[13] == '?');
+    const char* qmark = strchr(p, '?');
+    const char* query = qmark ? qmark + 1 : "";
+    const size_t pathlen = qmark ? (size_t)(qmark - p) : strlen(p);
+    const bool spool_list    = pathlen == 13 && !strncmp(p, "/api/v1/spool", 13);
+    const bool filament_list = pathlen == 16 && !strncmp(p, "/api/v1/filament", 16);
+    const bool vendor_list   = pathlen == 14 && !strncmp(p, "/api/v1/vendor", 14);
+    const bool location_list = pathlen == 16 && !strncmp(p, "/api/v1/location", 16);
+    const bool catalog_index = pathlen == 29 && !strncmp(p, "/api/v1/external/manufacturer", 29);
     if (spool_list) {
       LsSpoolmanCtx ctx;
       if (!localStorageSpoolmanCtx(&ctx)) return -1;
       LocalSpoolStream lss;
-      if (!lss.begin(ctx, p[13] == '?' ? p + 14 : "", s_list_chunk, sizeof(s_list_chunk))) return -1;
+      if (!lss.begin(ctx, query, s_list_chunk, sizeof(s_list_chunk))) return -1;
       localInventoryLock();
       DeserializationError e = filter
           ? deserializeJson(doc, lss, DeserializationOption::Filter(*filter))
           : deserializeJson(doc, lss);
+      localInventoryUnlock();
+      if (out_err) *out_err = e;
+      return e ? -2 : 200;
+    }
+    if (catalog_index) {
+      const int st = localStorageCatalogStatus();
+      if (st == 0) return 404;
+      if (st == 2) return 422;
+      LsCatalogIo cio;
+      if (!localStorageCatalogIo(&cio)) return 404;
+      LocalCatalogIndexStream lcis;
+      if (!lcis.begin(cio, s_list_chunk, sizeof(s_list_chunk))) return 422;
+      DeserializationError e = filter
+          ? deserializeJson(doc, lcis, DeserializationOption::Filter(*filter))
+          : deserializeJson(doc, lcis);
+      if (out_err) *out_err = e;
+      return e ? -2 : 200;
+    }
+    if (filament_list || vendor_list || location_list) {
+      LsSpoolmanCtx ctx;
+      if (!localStorageSpoolmanCtx(&ctx)) return -1;
+      const LsListKind kind = filament_list ? LS_LIST_FILAMENT
+                            : vendor_list   ? LS_LIST_VENDOR
+                                            : LS_LIST_LOCATION;
+      LocalListStream lls;
+      if (!lls.begin(ctx, query, kind, s_list_chunk, sizeof(s_list_chunk))) return -1;
+      localInventoryLock();
+      DeserializationError e = filter
+          ? deserializeJson(doc, lls, DeserializationOption::Filter(*filter))
+          : deserializeJson(doc, lls);
       localInventoryUnlock();
       if (out_err) *out_err = e;
       return e ? -2 : 200;
@@ -379,6 +302,16 @@ int spoolmanGetStreamed(const char* base_url, const char* path, uint32_t timeout
                         SpoolmanBodyReader read, void* ctx) {
   if (!hasBaseUrl(base_url) || !path || !read) return -1;
   if (spoolmanIsLocal(base_url)) {
+    if (strncmp(path, "/api/v1/external/manufacturer", 29) == 0) {
+      const int st = localStorageCatalogStatus();
+      if (st == 0) return 404;
+      if (st == 2) return 422;
+      LsCatalogIo cio;
+      if (!localStorageCatalogIo(&cio)) return 404;
+      LocalCatalogIndexStream lcis;
+      if (!lcis.begin(cio, s_list_chunk, sizeof(s_list_chunk))) return 422;
+      return read(lcis, ctx) ? 200 : -2;
+    }
     if (strncmp(path, "/api/v1/external/filament", 25) == 0) {
       const int st = localStorageCatalogStatus();
       if (st == 0) return 404;

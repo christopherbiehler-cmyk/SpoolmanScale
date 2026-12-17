@@ -12,6 +12,7 @@ root = Path(__file__).parents[1]
 source = r'''
 #include "services/local_spoolman.h"
 #include "services/local_spoolman_stream.h"
+#include "services/local_list_stream.h"
 #include "services/local_store_internal.h"
 #include <cassert>
 #include <cstdio>
@@ -113,6 +114,29 @@ int main() {
   assert(call(ctx, "GET", "/api/v1/location", nullptr, nullptr, out, sizeof(out)) == 200);
   assert(strstr(out, "Shelf A") != nullptr);
 
+  // streaming filament/vendor/location lists match the buffered lists
+  {
+    char work[1024];
+    const char* want[3] = { "Matte Black", "Bambu Lab", "Shelf A" };
+    const LsListKind kind[3] = { LS_LIST_FILAMENT, LS_LIST_VENDOR, LS_LIST_LOCATION };
+    for (int k = 0; k < 3; k++) {
+      LsListStream* ls = nullptr;
+      LsListBegin b = { &ctx, nullptr, kind[k], work, sizeof(work) };
+      assert(lsListBegin(b, &ls));
+      char* dst = out; size_t used = 0;
+      for (;;) {
+        const char* d = nullptr; size_t l = 0;
+        const int r = lsListStep(ls, &d, &l);
+        if (r == 1) break;
+        assert(r == 0);
+        if (used + l < sizeof(out)) { memcpy(dst + used, d, l); used += l; }
+      }
+      lsListEnd(ls);
+      dst[used] = '\0';
+      assert(strstr(dst, want[k]) != nullptr);
+    }
+  }
+
   // native tags: reader, scan before link, link, scan after, search
   assert(call(ctx, "GET", "/api/v1/tag/reader", nullptr, nullptr, out, sizeof(out)) == 200);
   assert(call(ctx, "POST", "/api/v1/tag/scan", nullptr, "{\"uid\":\"04:A1:B2:C3:D4:E5:F6\"}", out, sizeof(out)) == 200);
@@ -207,6 +231,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/local_spoolman.cpp"),
                     str(root / "src/services/local_spoolman_stream.cpp"),
+                    str(root / "src/services/local_list_stream.cpp"),
                     str(root / "src/services/local_spoolman_json.cpp"),
                     str(root / "src/services/local_catalog.cpp"),
                     str(root / "src/services/material_family.cpp"),

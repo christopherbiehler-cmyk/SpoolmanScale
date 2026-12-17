@@ -68,3 +68,16 @@ struct LsCatalogListBegin {
 bool lsCatalogListBegin(const LsCatalogListBegin& in, LsCatalogListStream** out);
 int  lsCatalogListStep(LsCatalogListStream* s, const char** data, size_t* len);
 void lsCatalogListEnd(LsCatalogListStream* s);
+
+// Streaming variant of the maker/material index, one pair per step so a large
+// catalog never needs a big PSRAM buffer (N-13). step: 0 chunk, 1 done,
+// 2 read error. The caller answers 404/422 from the catalog status first.
+struct LsCatalogIndexStream;
+struct LsCatalogIndexBegin {
+  const LsCatalogIo* io;
+  char* buf;
+  size_t buf_size;
+};
+bool lsCatalogIndexBegin(const LsCatalogIndexBegin& in, LsCatalogIndexStream** out);
+int  lsCatalogIndexStep(LsCatalogIndexStream* s, const char** data, size_t* len);
+void lsCatalogIndexEnd(LsCatalogIndexStream* s);
