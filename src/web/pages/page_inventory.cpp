@@ -12,6 +12,7 @@
 #include "app/app_state.h"
 #include "app/deferred_actions.h"
 #include "hardware/local_storage_hw.h"
+#include "hardware/local_wipe.h"
 #include "hardware/sd_logger.h"
 #include "services/backend_profiles.h"
 #include "services/local_archive.h"
@@ -155,6 +156,8 @@ static String body() {
     h += T(STR_W_NAV_LOGS);
     h += F("</a><button class='quiet' id='iv-rep'>");
     h += T(STR_W_INV_REPORT);
+    h += F("</button><button class='danger' id='iv-wipe' data-ic='rm'>");
+    h += T(STR_W_INV_WIPE);
     h += F("</button></div>");
   }
   h += F("</div></div><script>");
@@ -186,6 +189,8 @@ static String body() {
   h += F(",hist:");   h += jsStr(T(STR_W_INV_HISTORY));
   h += F(",weigh:");  h += jsStr(T(STR_W_INV_WEIGH));
   h += F(",change:"); h += jsStr(T(STR_W_INV_CHANGE));
+  h += F(",wipe:");   h += jsStr(T(STR_W_INV_WIPE));
+  h += F(",wipeAsk:"); h += jsStr(T(STR_W_INV_WIPE_ASK));
   h += F("};"
          "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
@@ -342,6 +347,11 @@ static String body() {
          "fetch('/api/inventory/slot?n='+s.n).then(r=>{if(!r.ok)throw new Error();return r.text();})"
          ".then(ivImpText).catch(()=>flash('iv-im',IM.impBad,true,6000));});"
          "$('iv-slots').insertBefore(b,$('iv-slots').lastChild);}});}"
+         "if($('iv-wipe'))$('iv-wipe').addEventListener('click',function(){"
+         "ask(IM.wipeAsk.replace('%d',IST.active),IM.wipe,true,'rm').then(ok=>{"
+         "if(!ok)return;post('/api/inventory/wipe','wipe').then(r=>{"
+         "if(r.ok){flash('iv-im',WS.ok,false);setTimeout(()=>location.href='/backend',1500);}"
+         "else flash('iv-im',WS.err,true,5000);});});});"
          "if($('iv-rep'))$('iv-rep').addEventListener('click',function(){"
          "const rep='SpoolmanScale local inventory report\\n'+JSON.stringify(IST);"
          "if(navigator.clipboard)navigator.clipboard.writeText(rep).then(()=>flash('iv-im',IM.copied,false,4000));});"
@@ -779,6 +789,16 @@ static void routes(WebServer& srv) {
     }
     f.close();
     srv.sendContent("");
+  });
+
+  srv.on("/api/inventory/wipe", HTTP_POST, [&srv]() {
+    if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_INVENTORY))) return;
+    if (srv.arg("plain") != "wipe") { srv.send(400, "text/plain", T(STR_W_ERROR)); return; }
+    const bool ok = localInventoryWipeCard();
+    srv.send(ok ? 200 : 500, "text/plain", ok ? T(STR_W_SAVED) : T(STR_W_ERROR));
+    delay(400);
+    ESP.restart();
   });
 
   srv.on("/api/inventory/status", HTTP_GET, [&srv]() {

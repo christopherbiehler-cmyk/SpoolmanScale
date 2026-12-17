@@ -5192,6 +5192,12 @@ const char* const STRINGS[][3] = {
   { "Katalog fehlt (LS-10):\n%s im Browser laden",
     "Catalog missing (LS-10):\nload %s in the browser",
     "Catalogue absent :\n%s (LS-10)" },  // STR_DBPICK_NO_CATALOG
+  { "Lager löschen",
+    "Delete inventory",
+    "Effacer l'inventaire" },  // STR_W_INV_WIPE
+  { "Lager endgültig löschen? %d Spulen und alle Sicherungen auf der Karte werden entfernt.",
+    "Delete inventory? %d spools and all backups on the card are removed.",
+    "Effacer l'inventaire ? %d bobines et sauvegardes supprimées." },  // STR_W_INV_WIPE_ASK
 };
 
 StringID tagWriteResultString(uint8_t code) {
