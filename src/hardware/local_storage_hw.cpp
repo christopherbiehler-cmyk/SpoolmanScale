@@ -42,7 +42,7 @@ static char s_card_id[LS_INV_ID_CHARS + 1u] = "";
 #define LS_CAT_UP_BUF_BYTES 4096u
 static int s_cat_slot = -1;
 static bool s_cat_damaged = false;
-static volatile bool s_test_fail_write = false;
+static volatile bool s_test_fail_write = false, s_test_fail_journal = false;
 static bool s_logged_card_fail = false;
 static volatile bool s_arch_req = false;
 static uint32_t s_arch_id = 0;
