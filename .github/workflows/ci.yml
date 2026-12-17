@@ -205,6 +205,8 @@ jobs:
         run: python3 test/test_local_backup_rules.py
       - name: Test local catalog builder and reader
         run: python3 test/test_local_catalog.py
+      - name: Test local archive operations
+        run: python3 test/test_local_archive.py
       - name: Test local Spoolman emulator
         run: python3 test/test_local_spoolman.py
       - name: Test local inventory against the contract checker
