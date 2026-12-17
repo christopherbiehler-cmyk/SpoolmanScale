@@ -819,6 +819,8 @@ static bool s_lost_connection = false;
 // line reads it for the same reason: "API error" below and "not in Spoolman"
 // above told the user two things, and only one was known.
 static int s_failure_text = -1;
+static bool s_retry_after_load = false;
+static LookupOrigin s_retry_origin = LOOKUP_FROM_BAMBU;
 
 // The recheck's pace. The gap is measured from the END of the last probe, 0
 // until the tick has seen the current lookup: measured from its start, a probe
@@ -1030,6 +1032,15 @@ void spoolmanRescanTick() {
     return;
   }
 
+  if (s_retry_after_load) {
+    if (!tag_present) s_retry_after_load = false;
+    else if (!localStorageLoading()) {
+      s_retry_after_load = false;
+      querySpoolman(s_last_query, s_retry_origin);
+      return;
+    }
+  }
+
   JsonDocument doc;
   // No second spelling here: the rescan only ever holds the uid it is named
   // after, and the tray notation it came from is long out of scope.
@@ -1223,6 +1234,8 @@ void querySpoolman(const char* tray_uuid, LookupOrigin origin) {
     s_failure_text = STR_LOADING_INVENTORY;
     lv_label_set_text(lbl_spoolman_weight, T(STR_LOADING_INVENTORY));
     lv_obj_set_style_text_color(lbl_spoolman_weight, lv_color_hex(UI_COL_INK_2), 0);
+    s_retry_after_load = true;
+    s_retry_origin = origin;
     return;
   }
   // A 4-byte MIFARE tag is looked up by its UID through the same call, so
