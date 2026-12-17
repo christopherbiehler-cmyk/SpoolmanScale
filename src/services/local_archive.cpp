@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <initializer_list>
 #include <string.h>
 
 #include "services/local_spoolman_json.h"
@@ -18,6 +19,65 @@ bool lsBodyArchived(const uint8_t* body, size_t len, bool* want) {
   if (strncmp(p, "true", 4) == 0) { *want = true; return true; }
   if (strncmp(p, "false", 5) == 0) { *want = false; return true; }
   return false;
+}
+
+bool lsBodyHasOtherFields(const uint8_t* body, size_t len) {
+  if (!body || len < 10) return false;
+  const char* b = (const char*)body;
+  for (const char* k : { "remaining_weight", "initial_weight", "spool_weight",
+                         "location", "lot_nr", "filament_id" }) {
+    if (strstr(b, k)) return true;
+  }
+  return false;
+}
+
+size_t lsStripArchived(const uint8_t* body, size_t len, char* out, size_t n) {
+  if (!body || !out || n < 2) return 0;
+  const char* b = (const char*)body;
+  const char* p = strstr(b, "\"archived\"");
+  if (!p) return 0;
+  const char* colon = strchr(p + 10, ':');
+  if (!colon) return 0;
+  const char* start = p;
+  const char* end = colon + 1;
+  while (end < b + len && (*end == ' ' || *end == '\t')) end++;
+  while (end < b + len && strchr("truefals", *end)) end++;
+  const char* copy_end = end;
+  if (copy_end < b + len && *copy_end == ',') copy_end++;
+  else if (start > b && *(start - 1) == ',') start--;
+  size_t head = (size_t)(start - b);
+  if (head >= n) head = n - 1;
+  memcpy(out, b, head);
+  size_t tail = (size_t)((b + len) - copy_end);
+  if (head + tail >= n) tail = n - head - 1;
+  memcpy(out + head, copy_end, tail);
+  out[head + tail] = '\0';
+  return head + tail;
+}
+
+bool lsArchiveSetAck(LsStorage* dev, uint32_t seq, const char* name) {
+  if (!dev || !dev->store) return false;
+  LsStore* store = dev->store;
+  uint8_t slot = LS_CONSUMER_SLOTS - 1;
+  for (uint8_t i = 0; i < LS_CONSUMER_SLOTS; i++) {
+    if (store->consumers[i].name[0] && name &&
+        strncmp(store->consumers[i].name, name, LS_CONSUMER_NAME_MAX) == 0) { slot = i; break; }
+    if (!store->consumers[i].name[0]) slot = i;
+  }
+  uint8_t pay[5];
+  lsPayloadAck(slot, seq, pay);
+  const uint32_t eseq = lsStoreNextSeq(store);
+  LsEntryView ev = {};
+  ev.type = LS_ENTRY_ACK;
+  ev.seq = eseq;
+  snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", store->inventory_id);
+  ev.payload = pay;
+  ev.payload_len = 5;
+  uint8_t ent[LS_ENTRY_OVERHEAD + 8];
+  const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
+  if (!elen || lsStorageJournalAppend(dev, ent, elen) != LS_OK ||
+      lsStoreApplyEntry(store, ent, elen) != LS_OK) return false;
+  return true;
 }
 
 static int archErr(char* out, size_t n, int http, const char* code, const char* msg) {

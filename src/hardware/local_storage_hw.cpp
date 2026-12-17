@@ -831,7 +831,21 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
       bool want = false;
       if (lsBodyArchived(req.body, req.body_len, &want)) {
         const uint32_t id = (uint32_t)atol(req.path + 14);
-        if (id && archRequestSync(id, want ? 1 : 2, out, out_size, status)) return true;
+        if (!id) { *status = 400; return true; }
+        if (lsBodyHasOtherFields(req.body, req.body_len)) {
+          char stripped[512];
+          lsStripArchived(req.body, req.body_len, stripped, sizeof(stripped));
+          LsSpoolmanReq r2 = req;
+          r2.body = (const uint8_t*)stripped;
+          r2.body_len = strlen(stripped);
+          if (want) {
+            if (!localStorageHandle(r2, out, out_size, status) || *status < 200 || *status >= 300) return true;
+            return archRequestSync(id, 1, out, out_size, status);
+          }
+          if (!archRequestSync(id, 2, out, out_size, status) || *status < 200 || *status >= 300) return true;
+          return localStorageHandle(r2, out, out_size, status);
+        }
+        if (archRequestSync(id, want ? 1 : 2, out, out_size, status)) return true;
       }
     }
     if (single && strcmp(req.method, "DELETE") == 0) {
@@ -905,29 +919,7 @@ LocalStatusInfo localInventoryStatus() {
 bool localInventorySetAck(uint32_t seq, const char* name) {
   if (!s_inited || !s_dev || !s_lock) return false;
   xSemaphoreTake(s_lock, portMAX_DELAY);
-  LsStore* store = s_dev->store;
-  uint8_t slot = LS_CONSUMER_SLOTS - 1;
-  for (uint8_t i = 0; i < LS_CONSUMER_SLOTS; i++) {
-    if (store->consumers[i].name[0] && name &&
-        strncmp(store->consumers[i].name, name, LS_CONSUMER_NAME_MAX) == 0) { slot = i; break; }
-    if (!store->consumers[i].name[0]) slot = i;
-  }
-  uint8_t pay[5];
-  lsPayloadAck(slot, seq, pay);
-  const uint32_t eseq = lsStoreNextSeq(store);
-  LsEntryView ev = {};
-  ev.type = LS_ENTRY_ACK;
-  ev.seq = eseq;
-  snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", store->inventory_id);
-  ev.payload = pay;
-  ev.payload_len = 5;
-  uint8_t ent[LS_ENTRY_OVERHEAD + 8];
-  const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-  bool ok = false;
-  if (elen && commitRaw(nullptr, ent, elen) == LS_OK) {
-    (void)lsStoreSetAck(store, slot, name ? name : "web", seq);
-    ok = true;
-  }
+  const bool ok = lsArchiveSetAck(s_dev, seq, name);
   xSemaphoreGive(s_lock);
   return ok;
 }

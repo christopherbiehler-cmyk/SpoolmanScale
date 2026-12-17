@@ -13,6 +13,12 @@
 // op: 1 archive, 2 restore, 3 delete archived. Writes a JSON answer into out
 // and returns the HTTP status.
 bool lsBodyArchived(const uint8_t* body, size_t len, bool* want);
+// True when the PATCH body carries fields besides archived and rev_seq.
+bool lsBodyHasOtherFields(const uint8_t* body, size_t len);
+// Copies body without the archived member; returns the length (0 when absent).
+size_t lsStripArchived(const uint8_t* body, size_t len, char* out, size_t n);
+// Stores a consumer ack as an LS_ENTRY_ACK journal entry (caller holds the lock).
+bool lsArchiveSetAck(LsStorage* dev, uint32_t seq, const char* name);
 int lsArchiveOp(LsStorage* dev, uint32_t id, uint8_t op, char* out, size_t n);
 // Export callback: comma separated archived spool objects.
 bool lsArchiveExportJson(void* dev, LsExportSink sink, void* sink_ctx);
