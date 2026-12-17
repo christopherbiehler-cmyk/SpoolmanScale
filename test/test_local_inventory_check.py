@@ -1,8 +1,8 @@
 """CI interface test: compile the local Spoolman emulator with a tiny host HTTP
 frame (POSIX sockets, in memory) and run the vendored inventory contract checker
 (test/integration/check_inventory.py) against it, writes included. Every MUST
-has to pass; SHOULD warnings are printed as they come (no filament catalog
-until P4, no API key on the local profile)."""
+has to pass and no SHOULD warning may remain: a small catalog file from the
+browser builder serves the light form of the filament database."""
 import socket
 import subprocess
 import sys
@@ -15,6 +15,8 @@ checker = root / "test/integration/check_inventory.py"
 source = r'''
 #include "services/local_spoolman.h"
 #include "services/local_store_internal.h"
+
+#include <stdint.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -38,6 +40,14 @@ static int commitApply(void* ctx, const uint8_t* entry, size_t len) {
 
 static LsCatalogIo g_cio = { nullptr, nullptr, 0 };
 static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio, nullptr };
+static uint8_t* g_cat = nullptr;
+static uint32_t g_cat_size = 0;
+
+static bool catRead(void*, uint32_t off, uint8_t* buf, uint32_t len) {
+  if (off > g_cat_size || len > g_cat_size - off) return false;
+  memcpy(buf, g_cat + off, len);
+  return true;
+}
 
 static void seed(void) {
   lsStoreInit(&g_st, "7K3M9QPX", 0);
@@ -147,9 +157,20 @@ static void handle(int fd) {
 }
 
 int main(int argc, char** argv) {
-  if (argc < 2) return 2;
+  if (argc < 3) return 2;
   signal(SIGPIPE, SIG_IGN);
   seed();
+  FILE* cf = fopen(argv[2], "rb");
+  if (!cf) return 6;
+  fseek(cf, 0, SEEK_END);
+  g_cat_size = (uint32_t)ftell(cf);
+  fseek(cf, 0, SEEK_SET);
+  g_cat = (uint8_t*)malloc(g_cat_size);
+  if (!g_cat || fread(g_cat, 1, g_cat_size, cf) != g_cat_size) return 6;
+  fclose(cf);
+  g_ctx.catalog.ctx = nullptr;
+  g_ctx.catalog.read = catRead;
+  g_ctx.catalog.size = g_cat_size;
   const int port = atoi(argv[1]);
   int srv = socket(AF_INET, SOCK_STREAM, 0);
   if (srv < 0) return 3;
@@ -180,8 +201,31 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+FIXTURE = [
+    {"id": "fit-pla-red", "manufacturer": "Bambu Lab", "material": "PLA",
+     "name": "Basic Red", "color_hex": "FF0000", "density": 1.24, "diameter": 1.75,
+     "weight": 1000, "spool_weight": 250, "extruder_temp": 210, "bed_temp": 55},
+    {"id": "fit-petg-black", "manufacturer": "Polymaker", "material": "PETG",
+     "name": "PolyLite Black", "color_hex": "000000", "density": 1.25,
+     "diameter": 1.75, "weight": 1000, "spool_weight": 140},
+]
+NODE = r'''
+const fs = require('fs');
+const cb = require(process.argv[2]);
+const list = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const r = cb.buildFromFilaments(list, 1700000000);
+fs.writeFileSync(process.argv[4], Buffer.from(r.bytes));
+'''
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / "fix.json").write_text(__import__("json").dumps(FIXTURE))
+        (t / "build.js").write_text(NODE)
+        catalog = t / "catalog.bin"
+        subprocess.run(["node", str(t / "build.js"), str(root / "tools/catalog_builder.js"),
+                        str(t / "fix.json"), str(catalog)], check=True)
         cpp = Path(tmp) / "server.cpp"
         binary = Path(tmp) / "server"
         cpp.write_text(source)
@@ -197,7 +241,7 @@ def main() -> int:
                         str(root / "src/services/material_family.cpp"),
                         "-o", str(binary)], check=True)
         port = free_port()
-        server = subprocess.Popen([str(binary), str(port)], stdout=subprocess.PIPE, text=True)
+        server = subprocess.Popen([str(binary), str(port), str(catalog)], stdout=subprocess.PIPE, text=True)
         try:
             ready = server.stdout.readline().strip()
             if ready != "ready":
@@ -212,13 +256,8 @@ def main() -> int:
             if run.returncode != 0:
                 print("check_inventory.py: MUST failed", file=sys.stderr)
                 return 1
-            if "0 MUST failed" not in out:
-                print("no summary line from check_inventory.py", file=sys.stderr)
-                return 1
-            unexpected = [line for line in out.splitlines()
-                          if line.startswith("warn") and "filament database" not in line]
-            if unexpected:
-                print("unexpected SHOULD warnings:\n" + "\n".join(unexpected), file=sys.stderr)
+            if "0 MUST failed, 0 SHOULD warnings" not in out:
+                print("check_inventory.py left warnings or no summary line", file=sys.stderr)
                 return 1
         finally:
             server.terminate()
