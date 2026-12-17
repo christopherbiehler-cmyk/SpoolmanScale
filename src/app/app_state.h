@@ -152,6 +152,8 @@ extern char sm_hw_uid_value[CARD_UIDS_MAX];
 // they do. Archiving in Spoolman sets remaining_weight to 0, so a silent
 // weighing here would record a full spool as empty stock.
 extern bool sm_archived;
+// The archive date shown by the archived-tag dialog, as a DE day "TT.MM.JJJJ".
+extern char sm_archived_at[16];
 
 // The spool that already holds the tag a link was just refused for, or 0.
 // Written by patchSpoolTag() on Spoolman's 409, read by the link flow so it

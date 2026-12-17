@@ -81,7 +81,7 @@ void  applyServerColor(const String& sm_color, bool is_bambu_tag);
 void  scheduleRescan(const char* uid, const char* format);
 void  paintLookupFailure(int code, int fallback_id);
 void  uidShadowReport(int spool_id, int rank, bool archived);
-void  showArchivedSpool(int archived_id);
+void  showArchivedSpool(int archived_id, const char* uid, bool is_bambu);
 
 // Asks the uid index about the tag, logs what it said and sets s_shadow.
 // True when the index answered "unknown" and no scan is owed.

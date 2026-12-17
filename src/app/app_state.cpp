@@ -104,6 +104,8 @@ char  sm_page_url[SPOOL_LINK_LEN] = "";
 char  sm_tag_values[TAG_FIELD_COUNT][CARD_UIDS_MAX] = {};
 char  sm_hw_uid_value[CARD_UIDS_MAX] = "";
 bool  sm_archived = false;
+// The archive date shown by the archived-tag dialog, as a DE day "TT.MM.JJJJ".
+char  sm_archived_at[16] = "";
 int   sm_tag_conflict_spool = 0;
 int   sm_tag_conflict_filament = 0;
 

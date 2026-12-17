@@ -13,6 +13,7 @@
 #include "bambu/bambu_tag.h"
 #include "hardware/sd_logger.h"
 #include "lang.h"
+#include "ui/archived_tag_popup.h"
 
 // From ui/spool_flow.cpp: whether a spool of an inventory list is bound to a
 // tag, through whichever of the tag fields. Handed to services/spool_cache with
@@ -640,6 +641,22 @@ void querySpoolmanById(int spool_id) {
   // Found and archived is a state of its own, see app_state.h. Read here
   // because this is the one path that fetches a spool whole.
   sm_archived     = spool["archived"] | false;
+  sm_archived_at[0] = '\0';
+  if (sm_archived) {
+    // The archived-tag dialog names the day this spool was archived. The local
+    // backend keeps it in registered (falling back to updated_at); a real
+    // Spoolman only sets `archived` plus its updated_at. Shown as a DE day.
+    String reg = spool["registered"] | String("");
+    if (!reg.length()) reg = spool["updated_at"] | String("");
+    reg.trim();
+    if (reg.length()) {
+      char day[11];
+      isoDayLocal(reg.c_str(), day, sizeof(day));
+      char de_date[12];
+      isoToDe(day, de_date, sizeof(de_date));
+      snprintf(sm_archived_at, sizeof(sm_archived_at), "%s", de_date);
+    }
+  }
   sm_filament_id  = spool["filament"]["id"] | 0;
   sm_vendor_id    = spool["filament"]["vendor"]["id"] | 0;
   sm_remaining    = spool["remaining_weight"] | 0.0f;
@@ -1160,7 +1177,7 @@ void uidShadowReport(int spool_id, int rank, bool archived) {
 // querySpoolmanById() reads `archived` and sets sm_archived, so everything
 // that writes holds off. The caller gives its own document up first - the
 // fetch wants the PSRAM back - and returns after this.
-void showArchivedSpool(int archived_id) {
+void showArchivedSpool(int archived_id, const char* uid, bool is_bambu) {
   Serial.printf("Backend: spool archived (ID=%d)\n", archived_id);
   logSDf("Backend: found ID=%d, archived", archived_id);
   querySpoolmanById(archived_id);
@@ -1173,6 +1190,8 @@ void showArchivedSpool(int archived_id) {
     lv_obj_set_style_text_color(lbl_spoolman_weight, lv_color_hex(UI_COL_ARCHIVED), 0);
     lv_label_set_text(lbl_spoolman_pct, "");
     if (lbl_scale_diff) lv_obj_set_width(lbl_scale_diff, 0);
+    // Draft: restore the spool or create a new one instead (niko_fragen.md F3).
+    showArchivedTagDialog(uid, is_bambu, sm_archived_at);
   }
   updateLinkButton();
 }

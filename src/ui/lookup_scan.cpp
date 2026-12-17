@@ -483,7 +483,7 @@ LookupStep lookupResolveActive(const LookupCtx& c, JsonDocument& doc,
     if (spool["archived"] | false) {
       const int archived_id = spool["id"] | 0;
       doc.clear();             // the byId fetch wants the PSRAM back
-      showArchivedSpool(archived_id);
+      showArchivedSpool(archived_id, tray_uuid, is_bambu_tag);
       return LOOKUP_DONE;
     }
 
@@ -922,7 +922,7 @@ void lookupResolveArchive(const LookupCtx& c, JsonDocument* doc2p,
         const int archived_id = spool["id"] | 0;
         uidShadowReport(archived_id, archived_rank, true);
         doc2.clear();          // the byId fetch wants the PSRAM back
-        showArchivedSpool(archived_id);
+        showArchivedSpool(archived_id, tray_uuid, c.is_bambu_tag);
         return;
       }
     }

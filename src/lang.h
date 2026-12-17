@@ -2349,6 +2349,9 @@ enum StringID {
   STR_W_INV_WIPE_ASK,
   STR_LOADING_INVENTORY,
   STR_W_INV_STAND_AGE,
+  STR_ARCH_TAG_MSG,     // Archived-tag dialog: message, %d spool number, %s date
+  STR_ARCH_TAG_RESTORE, // Archived-tag dialog: restore the spool
+  STR_ARCH_TAG_NEW,     // Archived-tag dialog: create a new spool instead
   STR_COUNT
 };
 

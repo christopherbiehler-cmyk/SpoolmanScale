@@ -5204,6 +5204,15 @@ const char* const STRINGS[][3] = {
   { "Stand: %d Tage alt",
     "Stand: %d days old",
     "État : %d jours" },  // STR_W_INV_STAND_AGE
+  { "Dieser Tag gehörte zu Spule #%d, archiviert am %s.",
+    "This tag belonged to spool #%d, archived on %s.",
+    "Ce tag appartenait à la bobine #%d, archivée le %s." },  // STR_ARCH_TAG_MSG
+  { "Spule zurückholen",
+    "Restore spool",
+    "Restaurer bobine" },  // STR_ARCH_TAG_RESTORE
+  { "Neue Spule anlegen",
+    "Create new spool",
+    "Créer une bobine" },  // STR_ARCH_TAG_NEW
 };
 
 StringID tagWriteResultString(uint8_t code) {
