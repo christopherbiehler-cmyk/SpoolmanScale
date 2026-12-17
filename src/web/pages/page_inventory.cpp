@@ -191,6 +191,7 @@ static String body() {
   h += F(",change:"); h += jsStr(T(STR_W_INV_CHANGE));
   h += F(",wipe:");   h += jsStr(T(STR_W_INV_WIPE));
   h += F(",wipeAsk:"); h += jsStr(T(STR_W_INV_WIPE_ASK));
+  h += F(",standAge:"); h += jsStr(T(STR_W_INV_STAND_AGE));
   h += F("};"
          "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
@@ -271,7 +272,8 @@ static String body() {
          "if(IST.catalog_age>=0)st+=' | catalog '+IST.catalog_age+' d';"
          "if(!IST.card)st+=' | no SD';"
          "if(IST.exslot)st+=' | export #'+IST.exslot+(IST.extime?' '+new Date(IST.extime*1000).toLocaleDateString():'');"
-         "if(IST.standts)st+=' | '+IM.stand.replace('%s',new Date(IST.standts*1000).toLocaleString());"
+         "if(IST.standts){const sd=(IST.now&&IST.now>=IST.standts)?Math.floor((IST.now-IST.standts)/86400):-1;"
+         "st+=' | '+(sd>=0?IM.standAge.replace('%d',sd):IM.stand.replace('%s',new Date(IST.standts*1000).toLocaleString()));}"
          "if(IST.archive)st+=' | arch '+IST.archive;"
          "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
          "$('iv-st').textContent=st;"

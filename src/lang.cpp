@@ -5198,6 +5198,12 @@ const char* const STRINGS[][3] = {
   { "Lager endgültig löschen? %d Spulen und alle Sicherungen auf der Karte werden entfernt.",
     "Delete inventory? %d spools and all backups on the card are removed.",
     "Effacer l'inventaire ? %d bobines et sauvegardes supprimées." },  // STR_W_INV_WIPE_ASK
+  { "Lager wird geladen",
+    "Inventory loading",
+    "Chargement" },  // STR_LOADING_INVENTORY
+  { "Stand: %d Tage alt",
+    "Stand: %d days old",
+    "État : %d jours" },  // STR_W_INV_STAND_AGE
 };
 
 StringID tagWriteResultString(uint8_t code) {

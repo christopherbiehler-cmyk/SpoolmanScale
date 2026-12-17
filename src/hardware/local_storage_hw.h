@@ -35,6 +35,8 @@ void localStorageAdopt(bool yes);
 void localStorageForgetId();
 
 bool localStorageReady();
+// True while the inventory is still loading from the card in the background.
+bool localStorageLoading();
 void localStorageTick();
 bool localStorageSleepReady();
 

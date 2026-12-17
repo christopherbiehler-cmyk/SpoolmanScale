@@ -65,8 +65,7 @@ static uint8_t s_err_head = 0;
 static uint8_t s_err_count = 0;
 static void noteErr(const char* code) {
   if (!code || !code[0]) return;
-  LocalErrEv& e = s_err_ring[s_err_head]; snprintf(e.code, sizeof(e.code), "%s", code);
-  const time_t t = time(nullptr); e.at = t > 1000000000 ? (uint32_t)t : 0;
+  LocalErrEv& e = s_err_ring[s_err_head]; snprintf(e.code, sizeof(e.code), "%s", code); const time_t t = time(nullptr); e.at = t > 1000000000 ? (uint32_t)t : 0;
   s_err_head = (uint8_t)((s_err_head + 1u) % 5u); if (s_err_count < 5) s_err_count++;
 }
 static SemaphoreHandle_t s_cat_req_mtx = nullptr;
@@ -84,8 +83,7 @@ static uint32_t s_cat_up_woff = 0;
 static uint32_t s_cat_up_buflen = 0;
 static uint8_t* s_cat_up_buf = nullptr;
 static bool hwFlashRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
-  (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
-  return esp_partition_read(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
+  (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false; return esp_partition_read(s_part, DATA_LOCAL_BUFFER_OFFSET + off, buf, len) == ESP_OK;
 }
 static bool hwFlashWrite(void* ctx, uint32_t off, const uint8_t* buf, uint32_t len) {
   (void)ctx; if (!s_part || off > DATA_LOCAL_BUFFER_BYTES || len > DATA_LOCAL_BUFFER_BYTES - off) return false;
@@ -574,6 +572,7 @@ static bool doSetup() {
   return s_inited;
 }
 bool localStorageReady() { return s_inited; }
+bool localStorageLoading() { return s_inited && s_dev && s_dev->loading; }
 LocalStorageState localStorageState() { return s_act_state; }
 uint32_t localStorageFoundCount() { return s_found_count; }
 int localStorageLastBoot() { return s_last_boot; }

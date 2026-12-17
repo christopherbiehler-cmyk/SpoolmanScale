@@ -26,6 +26,7 @@ bool spoolHasAnyTag(JsonObjectConst spool);
 #include "services/drying_sync.h"
 #include "services/location_state.h"
 #include "services/backend.h"
+#include "hardware/local_storage_hw.h"
 #include "services/breadcrumb.h"
 #include "services/backend_api.h"
 #include "services/filaman_api.h"
@@ -1217,6 +1218,12 @@ void querySpoolman(const char* tray_uuid, LookupOrigin origin) {
   s_recheck_phase = RECHECK_PHASE_FAST;
   s_lookup_epoch++;
   s_shadow = SHADOW_NOT_ASKED;
+  if (backendProfileIsLocal() && localStorageLoading()) {
+    s_failure_text = STR_LOADING_INVENTORY;
+    lv_label_set_text(lbl_spoolman_weight, T(STR_LOADING_INVENTORY));
+    lv_obj_set_style_text_color(lbl_spoolman_weight, lv_color_hex(UI_COL_INK_2), 0);
+    return;
+  }
   // A 4-byte MIFARE tag is looked up by its UID through the same call, so
   // the log names what was actually sent.
   if (tray_uuid && strlen(tray_uuid) == 32) {
