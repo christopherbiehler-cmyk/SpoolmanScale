@@ -1,6 +1,7 @@
 #include "spoolman_api.h"
 #include "app_config.h"
 #include "services/backend.h"
+#include "services/local_catalog.h"
 #include "services/backend_profiles.h"
 #include "services/backend_http.h"
 #include "services/time_service.h"
@@ -15,6 +16,7 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <WiFiClient.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Every weight leaves this file as a whole gram.
@@ -80,6 +82,71 @@ class SpoolmanMemStream : public Stream {
   int available() override { return (int)(len - pos); }
   int read() override { return pos < len ? (int)(uint8_t)data[pos++] : -1; }
   int peek() override { return pos < len ? (int)(uint8_t)data[pos] : -1; }
+  size_t write(uint8_t) override { return 0; }
+};
+
+// Percent-decodes the value of key in the query part of path ("" when absent).
+static String queryVal(const String& path, const char* key) {
+  const int q = path.indexOf('?');
+  if (q < 0) return String();
+  const String query = path.substring(q + 1);
+  const int k = query.indexOf(String(key) + "=");
+  if (k < 0) return String();
+  const int v = k + (int)strlen(key) + 1;
+  const int amp = query.indexOf('&', v);
+  const String raw = amp < 0 ? query.substring(v) : query.substring(v, amp);
+  String out;
+  out.reserve(raw.length());
+  for (size_t i = 0; i < raw.length(); i++) {
+    const char c = raw[i];
+    if (c == '%' && i + 2 < raw.length()) {
+      char hx[3] = { raw[i + 1], raw[i + 2], 0 };
+      out += (char)strtol(hx, nullptr, 16);
+      i += 2;
+    } else if (c == '+') out += ' ';
+    else out += c;
+  }
+  return out;
+}
+
+// Pulls the catalog list piece by piece from the loop via the handshake, so a
+// large maker/material list never needs the big PSRAM buffer (N-13, C-10).
+class LocalCatalogStream : public Stream {
+ public:
+  LsCatalogListStream* st = nullptr;
+  const char* chunk = nullptr;
+  size_t chunk_len = 0, chunk_pos = 0;
+  bool done = false;
+  ~LocalCatalogStream() { if (st) lsCatalogListEnd(st); }
+  bool begin(const LsCatalogIo& io, const char* maker, const char* material,
+             char* buf, size_t n) {
+    LsCatalogListBegin b = { &io, maker, material, buf, n };
+    return lsCatalogListBegin(b, &st);
+  }
+  bool fill() {
+    if (done || !st) return false;
+    const int r = lsCatalogListStep(st, &chunk, &chunk_len);
+    chunk_pos = 0;
+    if (r == 1) { done = true; return false; }
+    if (r != 0) { done = true; return false; }
+    return true;
+  }
+  int available() override {
+    int total = 0;
+    for (;;) {
+      if (chunk_pos < chunk_len) { total += (int)(chunk_len - chunk_pos); break; }
+      if (!fill()) break;
+    }
+    return total;
+  }
+  int read() override {
+    if (chunk_pos >= chunk_len && !fill()) return -1;
+    return (int)(uint8_t)chunk[chunk_pos++];
+  }
+  int peek() override {
+    if (chunk_pos >= chunk_len && !fill()) return -1;
+    return (int)(uint8_t)chunk[chunk_pos];
+  }
   size_t write(uint8_t) override { return 0; }
 };
 
@@ -251,6 +318,18 @@ int spoolmanGetStreamed(const char* base_url, const char* path, uint32_t timeout
                         SpoolmanBodyReader read, void* ctx) {
   if (!hasBaseUrl(base_url) || !path || !read) return -1;
   if (spoolmanIsLocal(base_url)) {
+    if (strncmp(path, "/api/v1/external/filament", 25) == 0) {
+      const int st = localStorageCatalogStatus();
+      if (st == 0) return 404;
+      if (st == 2) return 422;
+      LsCatalogIo cio;
+      if (!localStorageCatalogIo(&cio)) return 404;
+      char wbuf[768];
+      LocalCatalogStream lcs;
+      if (!lcs.begin(cio, queryVal(path, "manufacturer").c_str(),
+                      queryVal(path, "material").c_str(), wbuf, sizeof(wbuf))) return 422;
+      return read(lcs, ctx) ? 200 : -2;
+    }
     char* buf = localBuf();
     if (!buf) return -1;
     const int code = spoolmanLocal("GET", String(base_url) + path, String(), buf, LS_LOCAL_BUF_SIZE);
