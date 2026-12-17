@@ -376,7 +376,7 @@ LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
         s.tags[s.tag_count].format = strcmp(tj["format"] | "", "bambu") == 0 ? LS_TAGFMT_BAMBU : LS_TAGFMT_NTAG;
         s.tag_count++;
       }
-      const LsStatus ast = lsStorageArchiveAdd(dev, s, fil, ven);
+      const LsStatus ast = lsStorageArchiveBatchAdd(dev, s, fil, ven);
       if (ast == LS_ERR_ARCHIVE_FULL) {
         if (err && err_size) snprintf(err, err_size, "archive.%d: full", ai + 1);
         heap_caps_free(st);
@@ -388,6 +388,14 @@ LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store) {
         return ast;
       }
       ai++;
+    }
+    // One index write for the whole batch: the record file and the index file
+    // are each opened once instead of once per entry (N-32).
+    const LsStatus cst = lsStorageArchiveBatchCommit(dev);
+    if (cst != LS_OK) {
+      if (err && err_size) snprintf(err, err_size, "archive commit");
+      heap_caps_free(st);
+      return cst;
     }
   }
   *out_store = st;

@@ -734,8 +734,11 @@ static void archiveIndexHeader(uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES], uint3
   lsPutU32(hdr + 12, lsCrc32(hdr, 12));
 }
 
-LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
-                             const LsFilamentRec& fil, const LsVendorRec& ven) {
+// Shared by the single add and the batch add: validate, encode, write the
+// record into archive.bin and update the in-memory index. Does not touch the
+// index file.
+static LsStatus archiveAddRecord(LsStorage* dev, const LsSpoolRec& spool,
+                                 const LsFilamentRec& fil, const LsVendorRec& ven) {
   if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
   LsArchiveIndex* a = dev->archive;
   if (a->count >= LS_MAX_ARCHIVE_SPOOLS) return LS_ERR_ARCHIVE_FULL;  // LS-18
@@ -750,6 +753,15 @@ LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
     return LS_ERR_IO;
   const LsStatus st = lsArchiveIndexAdd(a, spool);
   if (st != LS_OK) return st;
+  return LS_OK;
+}
+
+LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
+                             const LsFilamentRec& fil, const LsVendorRec& ven) {
+  const LsStatus st = archiveAddRecord(dev, spool, fil, ven);
+  if (st != LS_OK) return st;
+  LsArchiveIndex* a = dev->archive;
+  const uint32_t slot = a->count - 1;
   uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
   archiveIndexHeader(hdr, a->count);
   if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr)))
@@ -757,6 +769,29 @@ LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
   if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX,
                            LS_ARCHIVE_INDEX_HEADER_BYTES + slot * LS_ARCHIVE_INDEX_BYTES,
                            (const uint8_t*)&a->entries[slot], LS_ARCHIVE_INDEX_BYTES))
+    return LS_ERR_IO;
+  return LS_OK;
+}
+
+LsStatus lsStorageArchiveBatchAdd(LsStorage* dev, const LsSpoolRec& spool,
+                                  const LsFilamentRec& fil, const LsVendorRec& ven) {
+  return archiveAddRecord(dev, spool, fil, ven);
+}
+
+LsStatus lsStorageArchiveBatchCommit(LsStorage* dev) {
+  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
+  LsArchiveIndex* a = dev->archive;
+  // Entries are contiguous in memory and on disk (asserted in local_store.h):
+  // one write, then the header as the commit point.
+  if (a->count > 0 &&
+      !dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX,
+                           LS_ARCHIVE_INDEX_HEADER_BYTES,
+                           (const uint8_t*)a->entries,
+                           a->count * LS_ARCHIVE_INDEX_BYTES))
+    return LS_ERR_IO;
+  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
+  archiveIndexHeader(hdr, a->count);
+  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr)))
     return LS_ERR_IO;
   return LS_OK;
 }

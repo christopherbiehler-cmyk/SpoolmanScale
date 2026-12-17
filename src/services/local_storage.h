@@ -196,6 +196,14 @@ LsStatus lsStorageCommentWrite(LsStorage* dev, uint32_t slot, const char* text);
 LsStatus lsStorageCommentRead(LsStorage* dev, uint32_t slot, char* out, size_t out_size);
 LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
                              const LsFilamentRec& fil, const LsVendorRec& ven);
+// Batch archive write (import): add a record to the archive file and the
+// in-memory index without touching the index file, then commit the index file
+// once. The record and index files are each opened once per batch instead of
+// once per entry. Commit writes the entries first and the header (count) last,
+// so a power cut before the header leaves the previous index intact.
+LsStatus lsStorageArchiveBatchAdd(LsStorage* dev, const LsSpoolRec& spool,
+                                  const LsFilamentRec& fil, const LsVendorRec& ven);
+LsStatus lsStorageArchiveBatchCommit(LsStorage* dev);
 LsStatus lsStorageArchiveRead(const LsStorage* dev, uint32_t slot, LsSpoolRec& spool,
                               LsFilamentRec& fil, LsVendorRec& ven);
 // Removes the archive entry at slot, moving the last record into the gap.

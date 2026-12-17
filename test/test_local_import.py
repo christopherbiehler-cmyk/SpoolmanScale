@@ -82,6 +82,19 @@ int main() {
   assert(ven.id == 7 && strcmp(ven.name, "Bambu Lab") == 0);
   assert(lsStorageArchiveRead(&g_dev, 1, sp, fil, ven) == LS_OK);
   assert(sp.id == 101 && strcmp(sp.ss_key, "AR000002") == 0);
+  // The batch commit wrote the index file: header (count=2), then both entries.
+  uint8_t ihdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
+  assert(g_io.file_read(g_io.ctx, LS_PATH_ARCHIVE_INDEX, 0, ihdr, sizeof(ihdr)));
+  assert(lsGetU32(ihdr) == LS_ARCHIVE_INDEX_MAGIC);
+  assert(lsGetU32(ihdr + 8) == 2);
+  uint8_t ibuf[2 * LS_ARCHIVE_INDEX_BYTES];
+  assert(g_io.file_read(g_io.ctx, LS_PATH_ARCHIVE_INDEX, LS_ARCHIVE_INDEX_HEADER_BYTES,
+                        ibuf, sizeof(ibuf)));
+  LsArchiveIndexEntry e0, e1;
+  memcpy(&e0, ibuf, LS_ARCHIVE_INDEX_BYTES);
+  assert(e0.spool_id == 100);
+  memcpy(&e1, ibuf + LS_ARCHIVE_INDEX_BYTES, LS_ARCHIVE_INDEX_BYTES);
+  assert(e1.spool_id == 101);
   // The import becomes a new stand; the old one stays valid until verified.
   assert(lsStorageImportBegin(&g_dev, ns));
   pump();
