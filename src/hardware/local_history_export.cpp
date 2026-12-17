@@ -7,9 +7,11 @@
 bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx) {
   (void)ctx;
   const uint32_t total = localInventoryHistoryUsed() / LS_HISTORY_EVENT_BYTES;
+  // Keep the export slot from overflowing: at most the newest 2000 events.
+  const uint32_t start = total > 2000u ? total - 2000u : 0;
   bool first = true;
   char item[288];
-  for (uint32_t i = 0; i < total; i++) {
+  for (uint32_t i = start; i < total; i++) {
     LsHistoryEvent e;
     if (!localInventoryHistoryRead(i, &e)) continue;
     const int n = snprintf(item, sizeof(item),
