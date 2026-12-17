@@ -7,6 +7,7 @@
 
 #include "bambu/bambu_tag.h"
 #include "lang.h"
+#include "archived_tag_popup.h"
 #include "main_screen_helpers.h"
 #include "spool_flow.h"
 #include "spoolman_lookup.h"
@@ -20,6 +21,8 @@
 void clearTagDisplay() {
   // Whatever lookup is still out, its verdict has nothing left to paint on.
   lookupAbandon();
+  // The archived-tag choice goes with the spool that left.
+  closeArchivedTagDialog();
   // The label editor in the browser shows the last spool, not just one on the pad.
   labelSpoolRemember();
   lv_label_set_text(lbl_nfc_dot, LV_SYMBOL_BULLET);

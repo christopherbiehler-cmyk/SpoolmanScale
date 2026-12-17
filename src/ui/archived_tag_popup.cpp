@@ -2,9 +2,11 @@
 
 #include <lvgl.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "app/app_state.h"
 #include "lang.h"
+#include "spool_flow.h"
 #include "ui/theme.h"
 #include "ui/ui_common.h"
 #include "ui/unknown_spool_popup.h"
@@ -17,7 +19,7 @@ static lv_obj_t* s_popup = nullptr;
 static char s_uid[40] = "";
 static bool s_is_bambu = false;
 
-static void closeArchivedTagDialog() {
+void closeArchivedTagDialog() {
   if (s_popup) { lv_obj_del_async(s_popup); s_popup = nullptr; }
 }
 
@@ -89,6 +91,14 @@ void showArchivedTagDialog(const char* uid, bool is_bambu, const char* date) {
     const char* uid = s_uid;
     const bool is_bambu = s_is_bambu;
     closeArchivedTagDialog();
+    // Forget the archived match so the offer card stays open: it lives only
+    // while no spool is found (stillUnknown in unknown_spool_popup.cpp), and
+    // the link uid has to name the tag it would link (lookupFollowUp does the
+    // same for a tag that came up empty).
+    sm_found = false;
+    sm_archived = false;
+    strncpy(link_tag_uid, uid, sizeof(link_tag_uid) - 1);
+    link_tag_uid[sizeof(link_tag_uid) - 1] = '\0';
     unknownSpoolOffer(is_bambu, uid);
   }, LV_EVENT_CLICKED, NULL);
   lv_obj_t* lbl_new = lv_label_create(btn_new);
