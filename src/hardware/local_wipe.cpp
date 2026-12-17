@@ -3,6 +3,7 @@
 #include <SD.h>
 #include <stdio.h>
 
+#include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "services/local_storage.h"
 #include "services/prefs_store.h"
@@ -12,6 +13,7 @@ static void removeIfExists(const char* path) {
 }
 
 bool localInventoryWipeCard() {
+  localStorageFileClose();
   removeIfExists(LS_PATH_STATE_A);
   removeIfExists(LS_PATH_STATE_B);
   removeIfExists(LS_PATH_ARCHIVE);

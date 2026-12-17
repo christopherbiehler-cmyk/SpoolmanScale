@@ -103,10 +103,23 @@ static bool hwFileExists(void* ctx, const char* path) {
   (void)ctx;
   return SD.exists(path);
 }
+static File s_cache;
+static char s_cache_path[64];
+static bool s_cache_open = false;
+static File* hwFile(const char* path) {
+  if (s_cache_open && strcmp(s_cache_path, path) == 0) return &s_cache;
+  if (s_cache_open) { s_cache.close(); s_cache_open = false; }
+  s_cache = SD.open(path, "r+");
+  if (!s_cache) return nullptr;
+  snprintf(s_cache_path, sizeof(s_cache_path), "%s", path); s_cache_open = true;
+  return &s_cache;
+}
+static void hwFileClose() { if (s_cache_open) { s_cache.close(); s_cache_open = false; } }
 static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
   (void)ctx;
   if (SD.exists(path)) return false;
   if (!s_dev) return false;
+  if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
   File f = SD.open(path, FILE_WRITE);
   if (!f) return false;
   memset(s_dev->load_buf, 0, LS_STATE_PIECE_BYTES);
@@ -122,28 +135,23 @@ static bool hwFileCreate(void* ctx, const char* path, uint32_t size) {
 }
 static bool hwFileSize(void* ctx, const char* path, uint32_t* out) {
   (void)ctx;
-  File f = SD.open(path, "r+");
+  File* f = hwFile(path);
   if (!f) return false;
-  if (out) *out = (uint32_t)f.size();
-  f.close();
+  if (out) *out = (uint32_t)f->size();
   return true;
 }
 static bool hwFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len) {
   (void)ctx;
-  File f = SD.open(path, "r+");
+  File* f = hwFile(path);
   if (!f) return false;
-  const bool ok = f.seek(off) && f.read(buf, len) == (int)len;
-  f.close();
-  return ok;
+  return f->seek(off) && f->read(buf, len) == (int)len;
 }
 static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len) {
   (void)ctx;
   if (s_test_fail_write) return false;
-  File f = SD.open(path, "r+");
+  File* f = hwFile(path);
   if (!f) return false;
-  const bool ok = f.seek(off) && f.write(buf, len) == (int)len;
-  f.close();
-  return ok;
+  return f->seek(off) && f->write(buf, len) == (int)len;
 }
 static bool initIo() {
   s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
@@ -572,6 +580,7 @@ static bool doSetup() {
   return s_inited;
 }
 bool localStorageReady() { return s_inited; }
+void localStorageFileClose() { hwFileClose(); }
 bool localStorageLoading() { return s_inited && s_dev && s_dev->loading; }
 LocalStorageState localStorageState() { return s_act_state; }
 uint32_t localStorageFoundCount() { return s_found_count; }
