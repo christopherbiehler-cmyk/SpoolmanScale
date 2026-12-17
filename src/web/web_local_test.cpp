@@ -88,9 +88,10 @@ void localTestRoutes(WebServer& srv) {
 
   srv.on("/api/local/test/fault_write", HTTP_POST, [&srv]() {
     if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
-    const bool on = srv.arg("plain") == "1";
-    localStorageTestFailWrite(on);
-    srv.send(200, "application/json", on ? "{\"fault\":true}" : "{\"fault\":false}");
+    const String mode = srv.arg("plain");
+    const uint8_t m = mode == "1" ? 1 : mode == "2" ? 2 : 0;
+    localStorageTestFailWrite(m);
+    srv.send(200, "application/json", m ? (m == 2 ? "{\"fault\":\"journal\"}" : "{\"fault\":\"write\"}") : "{\"fault\":false}");
   });
 
   srv.on("/api/local/test/corrupt_stands", HTTP_POST, [&srv]() {

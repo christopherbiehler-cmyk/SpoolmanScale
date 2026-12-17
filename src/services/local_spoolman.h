@@ -23,7 +23,8 @@
 struct LsSpoolmanCtx {
   LsStore* store;
   LsArchiveIndex* archive;
-  bool (*commit)(void* ctx, const uint8_t* entry, size_t len);
+  // Returns LsStatus (0 = ok). LS_ERR_FULL maps to LS-05.
+  int (*commit)(void* ctx, const uint8_t* entry, size_t len);
   void* commit_ctx;
   // The filament catalog file for /api/v1/external/... (P4). Zeroed when no
   // catalog is available: those routes then answer 404 LS-10.

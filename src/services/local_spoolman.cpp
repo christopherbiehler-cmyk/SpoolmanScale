@@ -147,6 +147,15 @@ static bool qPlain(const char* query, const char* key, char* out, size_t n) {
 
 static int err(Jw* w, int status, const char* code, const char* msg);
 
+static int commitCode(const LsSpoolmanCtx& ctx, Jw& w, const uint8_t* ent, size_t elen, bool required) {
+  if (!elen) return err(&w, 500, "LS-14", "encode");
+  if (!ctx.commit) return required ? err(&w, 501, "", "read only") : 0;
+  const int st = ctx.commit(ctx.commit_ctx, ent, elen);
+  if (st == LS_OK) return 0;
+  if (st == LS_ERR_FULL) return err(&w, 503, "LS-05", "buffer full");
+  return err(&w, 500, "LS-14", "commit failed");
+}
+
 // DELETE /api/v1/{spool|filament|vendor}/{id}: removes the record and leaves a
 // deletion mark through the journal (commit).
 static int deleteTarget(const LsSpoolmanCtx& ctx, uint8_t target, uint32_t id, Jw& w) {
@@ -167,7 +176,8 @@ static int deleteTarget(const LsSpoolmanCtx& ctx, uint8_t target, uint32_t id, J
   ev.payload_len = 5;
   uint8_t ent[LS_ENTRY_OVERHEAD + 8];
   const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-  if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit failed");
+  const int cc = commitCode(ctx, w, ent, elen, true);
+  if (cc) return cc;
   jwRaw(&w, "{}");
   return 200;
 }
@@ -416,8 +426,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = sizeof(rec);
       uint8_t ent[LS_ENTRY_OVERHEAD + LS_FIELD_DEF_RECORD_BYTES];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
-        return err(&w, 500, "LS-14", "commit failed");
+      const int cc = commitCode(ctx, w, ent, elen, false);
+        if (cc) return cc;
       jwCh(&w, '{');
       jwStr(&w, "key"); jwCh(&w, ':'); jwStr(&w, fd.key);
       jwCh(&w, '}');
@@ -523,8 +533,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = sizeof(rec);
       uint8_t ent[LS_ENTRY_OVERHEAD + LS_VENDOR_RECORD_BYTES];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
-        return err(&w, 500, "LS-14", "commit failed");
+      const int cc = commitCode(ctx, w, ent, elen, false);
+        if (cc) return cc;
       jwVendor(&w, v);
       return 201;
     }
@@ -557,7 +567,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = (uint16_t)plen;
       uint8_t ent[LS_ENTRY_OVERHEAD + 64];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      const int cc = commitCode(ctx, w, ent, elen, true);
+      if (cc) return cc;
       jwVendor(&w, after);
       return 200;
     }
@@ -636,8 +647,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = sizeof(rec);
       uint8_t ent[LS_ENTRY_OVERHEAD + LS_FILAMENT_RECORD_BYTES];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
-        return err(&w, 500, "LS-14", "commit failed");
+      const int cc = commitCode(ctx, w, ent, elen, false);
+        if (cc) return cc;
       LsVendorRec v;
       const int vs = lsStoreFindVendorById(ctx.store, f.vendor_id);
       if (vs >= 0) (void)lsStoreGetVendor(ctx.store, vs, v);
@@ -676,7 +687,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = (uint16_t)plen;
       uint8_t ent[LS_ENTRY_OVERHEAD + 80];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      const int cc = commitCode(ctx, w, ent, elen, true);
+      if (cc) return cc;
       jwFilament(&w, after, vs >= 0 ? &v : nullptr);
       return 200;
     }
@@ -715,8 +727,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = sizeof(rec);
       uint8_t ent[LS_ENTRY_OVERHEAD + LS_SPOOL_RECORD_BYTES];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || (ctx.commit && !ctx.commit(ctx.commit_ctx, ent, elen)))
-        return err(&w, 500, "LS-14", "commit failed");
+      const int cc = commitCode(ctx, w, ent, elen, false);
+        if (cc) return cc;
       LsFilamentRec f;
       LsVendorRec v;
       lookupFilamentVendor(ctx.store, filament_id, &f, &v);
@@ -776,7 +788,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = (uint16_t)plen;
       uint8_t ent[LS_ENTRY_OVERHEAD + 96];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      const int cc = commitCode(ctx, w, ent, elen, true);
+      if (cc) return cc;
       LsFilamentRec f;
       LsVendorRec v;
       lookupFilamentVendor(ctx.store, s.filament_id, &f, &v);
@@ -826,7 +839,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
         ev.payload_len = (uint16_t)plen;
         uint8_t ent[LS_ENTRY_OVERHEAD + 160];
         const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-        if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+        const int cc = commitCode(ctx, w, ent, elen, true);
+      if (cc) return cc;
         LsFilamentRec f;
         LsVendorRec v;
         lookupFilamentVendor(ctx.store, after.filament_id, &f, &v);
@@ -867,7 +881,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
         ev.payload_len = (uint16_t)plen;
         uint8_t ent[LS_ENTRY_OVERHEAD + 160];
         const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-        if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+        const int cc = commitCode(ctx, w, ent, elen, true);
+      if (cc) return cc;
         jwRaw(&w, "{}");
         return 200;
       }
@@ -920,7 +935,8 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       ev.payload_len = (uint16_t)plen;
       uint8_t ent[LS_ENTRY_OVERHEAD + 256];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-      if (!elen || !ctx.commit(ctx.commit_ctx, ent, elen)) return err(&w, 500, "LS-14", "commit");
+      const int cc = commitCode(ctx, w, ent, elen, true);
+      if (cc) return cc;
       jwSpool(&w, after, f.id ? &f : nullptr, v.id ? &v : nullptr, ctx.base_url);
       return 200;
     }

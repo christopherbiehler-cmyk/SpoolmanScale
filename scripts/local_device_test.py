@@ -494,9 +494,35 @@ def cmd_c3(args):
     lines.append("Karte schreibt nicht (echter Schreibfehler + Standversuch): %s" % (
         "grün" if lw_ok else "rot"))
     all_ok = all_ok and lw_ok
-    lines += ["", "Hinweis: LS-05/18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
-              "Logzeile); LS-04, LS-06 und LS-11 werden echt ausgelöst; die echte Störung am "
-              "Kartenbus (LS-05) bleibt dem Gerätetest.", ""]
+    # Real LS-05: journal full on a write.
+    st_v, vend = dev.post_json("/api/v1/vendor", {"name": "C3 Vendor"})
+    vid = vend.get("id") if isinstance(vend, dict) else None
+    st_f, fil = dev.post_json("/api/v1/filament", {"name": "C3 Fil", "material": "PLA",
+                                                   "vendor_id": vid, "density": 1.24,
+                                                   "diameter": 1.75, "color_hex": "000000"})
+    fid = fil.get("id") if isinstance(fil, dict) else None
+    st_p, sp = dev.post_json("/api/v1/spool", {"filament_id": fid, "initial_weight": 1000,
+                                               "remaining_weight": 1000, "spool_weight": 200})
+    sid = sp.get("id") if isinstance(sp, dict) else None
+    ls05_ok = False
+    if sid:
+        dev.post("/api/local/test/fault_write", "2")
+        st5, b5 = dev.request("PATCH", "/api/v1/spool/%d" % sid,
+                              json.dumps({"remaining_weight": 500}).encode(),
+                              {"Content-Type": "text/plain"})
+        try:
+            j5 = json.loads(b5.decode("utf-8"))
+        except Exception:
+            j5 = {}
+        stlog, logb = dev.request("GET", "/api/log?src=int")
+        ls05_ok = (st5 == 503 and j5.get("code") == "LS-05" and stlog == 200 and
+                   "LS E LS-05" in logb.decode("utf-8", "replace"))
+        dev.post("/api/local/test/fault_write", "0")
+        dev.request("DELETE", "/api/v1/spool/%d" % sid)
+    lines.append("Puffer voll (echter Journal-Voll-Fehler): %s" % ("grün" if ls05_ok else "rot"))
+    all_ok = all_ok and ls05_ok
+    lines += ["", "Hinweis: LS-18/20 werden über die Testroute ausgelöst (Code, HTTP-Status, "
+              "Logzeile); LS-04, LS-05, LS-06 und LS-11 werden echt ausgelöst.", ""]
     report = "\n".join(lines)
     if args.out:
         open(args.out, "w", encoding="utf-8").write(report + "\n")

@@ -20,9 +20,9 @@ source = r'''
 static LsStore g_st;
 static LsArchiveIndex g_arch;
 
-static bool commitApply(void* ctx, const uint8_t* entry, size_t len) {
+static int commitApply(void* ctx, const uint8_t* entry, size_t len) {
   LsStore* s = (LsStore*)ctx;
-  return lsStoreApplyEntry(s, entry, len) == LS_OK;
+  return (int)lsStoreApplyEntry(s, entry, len);
 }
 
 static int call(LsSpoolmanCtx& c, const char* method, const char* path, const char* query,

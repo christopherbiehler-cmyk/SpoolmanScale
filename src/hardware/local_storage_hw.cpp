@@ -444,8 +444,10 @@ static void maybeDailyExport(bool calm) {
   s_export_tried_ms = millis() ? millis() : 1;
   if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
 }
-bool localStorageTestFailWrite(bool on) {
-  s_test_fail_write = on;
+bool localStorageTestFailWrite(uint8_t mode) {
+  s_test_fail_write = (mode == 1);
+  s_test_fail_journal = (mode == 2);
+  const bool on = (mode != 0);
   if (!on && s_inited && s_dev && s_lock) {
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_dev->card_failed = 0;
@@ -758,16 +760,17 @@ static void histNoteSpoolPatch(const LsEntryView& view) {
     pos += len;
   }
 }
-static bool commitRaw(void* ctx, const uint8_t* entry, size_t len) {
+static int commitRaw(void* ctx, const uint8_t* entry, size_t len) {
   (void)ctx;
-  if (!s_dev) return false;
+  if (!s_dev) return LS_ERR_BAD_ARG;
+  if (s_test_fail_journal) { logSD("LS E LS-05 buffer full"); return LS_ERR_FULL; }
   LsEntryView view;
   size_t consumed = 0;
   if (lsEntryDecode(entry, len, view, &consumed) == LS_OK && view.type == LS_ENTRY_FIELDS)
     histNoteSpoolPatch(view);
   LsStatus st = lsStorageJournalAppend(s_dev, entry, len);
   if (st == LS_OK) st = lsStoreApplyEntry(s_dev->store, entry, len);
-  return st == LS_OK;
+  return (int)st;
 }
 static void histDrain() {
   if (!s_inited || !s_dev) return;
@@ -849,24 +852,6 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   *status = code;
   return true;
 }
-size_t localInventoryBaseUrl(char* out, size_t n) {
-  if (!out || n < 8) return 0;
-  out[0] = '\0';
-  String b = prefsGetString("ls_base", "");
-  b.trim();
-  if (b.length()) {
-    if (!b.startsWith("http://") && !b.startsWith("https://")) b = "http://" + b;
-    while (b.length() > 8 && b.endsWith("/")) b.remove(b.length() - 1);
-    if ((size_t)b.length() >= n) return 0;
-    snprintf(out, n, "%s", b.c_str());
-    return strlen(out);
-  }
-  if (!wifi_ok) return 0;
-  IPAddress ip = WiFi.localIP();
-  if (ip == IPAddress(0, 0, 0, 0)) return 0;
-  snprintf(out, n, "http://%s", ip.toString().c_str());
-  return strlen(out);
-}
 void localInventoryLock() { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
 void localInventoryUnlock() { if (s_lock) xSemaphoreGive(s_lock); }
 LsStore* localInventoryStore() { return (s_inited && s_dev) ? s_dev->store : nullptr; }
@@ -924,7 +909,7 @@ bool localInventorySetAck(uint32_t seq, const char* name) {
   uint8_t ent[LS_ENTRY_OVERHEAD + 8];
   const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
   bool ok = false;
-  if (elen && commitRaw(nullptr, ent, elen)) {
+  if (elen && commitRaw(nullptr, ent, elen) == LS_OK) {
     (void)lsStoreSetAck(store, slot, name ? name : "web", seq);
     ok = true;
   }
