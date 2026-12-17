@@ -27,6 +27,7 @@ bool spoolHasAnyTag(JsonObjectConst spool);
 #include "services/location_state.h"
 #include "services/backend.h"
 #include "hardware/local_storage_hw.h"
+#include "services/backend_profiles.h"
 #include "services/breadcrumb.h"
 #include "services/backend_api.h"
 #include "services/filaman_api.h"
