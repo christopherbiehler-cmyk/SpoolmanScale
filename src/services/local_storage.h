@@ -45,7 +45,6 @@
 #define LS_QUIET_MS                     10000u
 #define LS_STAND_MAX_AGE_MS             300000u
 #define LS_STATE_WRITE_RETRIES          3u
-#define LS_STATE_STEPS_PER_PASS         16u
 
 #define LS_PATH_ROOT                    "/spoolmanscale"
 #define LS_PATH_INV                     "/spoolmanscale/inventory"
@@ -187,12 +186,14 @@ LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
 
 bool lsStorageLoading(const LsStorage* dev);
 bool lsStorageJournalPrepare(LsStorage* dev);  // calm moment: one erase at most
+bool lsStorageJournalHasRoom(const LsStorage* dev, size_t len);
 LsStatus lsStorageJournalAppend(LsStorage* dev, const uint8_t* entry, size_t len);
 void lsStorageJournalRelease(LsStorage* dev, uint32_t upto_seq);
 
-// One loop pass: advances the background load, the state writer and (when
-// calm) prepares the next journal sector. dirty/5 minute logic is inside.
-void lsStorageStep(LsStorage* dev, bool calm, uint32_t now_ms);
+// One loop pass: advances the background load, at most one 4 KB state piece
+// (paused while busy: tag on the reader or load on the scale) and, when calm,
+// prepares the next journal sector. dirty/5 minute logic is inside.
+void lsStorageStep(LsStorage* dev, bool calm, uint32_t now_ms, bool busy = false);
 
 // Import: write new_store as a new stand (head last), verify, then switch.
 bool lsStorageImportBegin(LsStorage* dev, LsStore* new_store);

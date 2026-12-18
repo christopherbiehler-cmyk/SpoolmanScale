@@ -154,6 +154,7 @@ static int commitCode(const LsSpoolmanCtx& ctx, Jw& w, const uint8_t* ent, size_
   const int st = ctx.commit(ctx.commit_ctx, ent, elen);
   if (st == LS_OK) return 0;
   if (st == LS_ERR_FULL) return err(&w, 503, "LS-05", "buffer full");
+  if (st == LS_ERR_LIMIT) return err(&w, 422, "LS-09", "limit reached");
   return err(&w, 500, "LS-14", "commit failed");
 }
 
@@ -193,6 +194,13 @@ bool lsQueryAllowArchived(const char* query) {
 // ------------------------------------------------------------
 
 static int spoolSlotFor(const LsStore* s, uint32_t id) { return lsStoreFindSpoolById(s, id); }
+
+static bool hasFreeSpoolSlot(const LsStore* s) {
+  LsSpoolRec tmp;
+  for (int i = 0; i < (int)LS_MAX_ACTIVE_SPOOLS; i++)
+    if (lsStoreGetSpool(s, i, tmp) != LS_OK) return true;
+  return false;
+}
 
 void lsLookupFilamentVendor(const LsStore* s, uint32_t filament_id, LsFilamentRec* f, LsVendorRec* v) {
   f->id = 0;
@@ -708,6 +716,7 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       bool p = false;
       const uint32_t filament_id = (uint32_t)bodyNum(body, body_len, "filament_id", &p);
       if (!p || filament_id == 0) return err(&w, 422, "", "filament_id missing");
+      if (!hasFreeSpoolSlot(ctx.store)) return err(&w, 422, "LS-09", "400 active spools; archive a spool first");
       LsSpoolRec s = {};
       s.filament_id = filament_id;
       s.valid |= LS_SPV_FILAMENT;
@@ -723,15 +732,20 @@ int lsSpoolmanHandle(const LsSpoolmanCtx& ctx, const LsSpoolmanReq& req, char* o
       s.id = lsStoreNextSpoolNumber(ctx.store);
       s.rev_seq = seq;
       lsKeyMake((uint64_t)seq * 7919u + 43u, s.ss_key);
-      uint8_t rec[LS_SPOOL_RECORD_BYTES];
-      if (lsSpoolEncode(s, rec, sizeof(rec)) != LS_OK) return err(&w, 500, "LS-14", "encode");
+      // Compact journal entry (N-03): 8-byte key + fields set on creation.
+      uint8_t pay[LS_KEY_CHARS + LS_SPOOL_RECORD_BYTES];
+      memcpy(pay, s.ss_key, LS_KEY_CHARS);
+      LsSpoolRec zero = {};
+      size_t plen = 0;
+      if (!lsPatchEncodeSpool(zero, s, pay + LS_KEY_CHARS, sizeof(pay) - LS_KEY_CHARS, &plen))
+        return err(&w, 500, "LS-14", "encode");
       LsEntryView ev = {};
-      ev.type = LS_ENTRY_NEW_SPOOL;
+      ev.type = LS_ENTRY_NEW_SPOOL_FIELDS;
       ev.seq = seq;
       snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", ctx.store->inventory_id);
-      ev.payload = rec;
-      ev.payload_len = sizeof(rec);
-      uint8_t ent[LS_ENTRY_OVERHEAD + LS_SPOOL_RECORD_BYTES];
+      ev.payload = pay;
+      ev.payload_len = (uint16_t)(LS_KEY_CHARS + plen);
+      uint8_t ent[LS_ENTRY_OVERHEAD + sizeof(pay)];
       const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
       const int cc = commitCode(ctx, w, ent, elen, false);
         if (cc) return cc;

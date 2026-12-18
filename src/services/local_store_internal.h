@@ -86,6 +86,15 @@ enum LsFieldId : uint8_t {
   LS_FID_EXTRA = 52,
 };
 
+// Restore entry payload (LS_ENTRY_RESTORE): flags, the seq of an optional
+// recreated vendor and filament, then those records and the spool record.
+#define LS_RESTORE_OFF_FLAGS       0u
+#define LS_RESTORE_OFF_VENDOR_SEQ  1u
+#define LS_RESTORE_OFF_FIL_SEQ     5u
+#define LS_RESTORE_OFF_RECORDS     9u
+#define LS_RESTORE_FLAG_VENDOR     1u
+#define LS_RESTORE_FLAG_FILAMENT   2u
+
 // Little-endian writer / reader over a fixed byte buffer.
 struct LsW {
   uint8_t* p;

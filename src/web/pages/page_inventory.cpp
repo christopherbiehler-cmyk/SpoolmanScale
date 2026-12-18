@@ -18,6 +18,7 @@
 #include "services/backend_profiles.h"
 #include "services/spoolman_api.h"
 #include "services/local_archive.h"
+#include "services/local_changes.h"
 #include "services/local_export.h"
 #include "services/local_spoolman_json.h"
 #include "services/prefs_store.h"
@@ -78,7 +79,7 @@ static void sendSpoolObj(WebServer& srv, const LsStore* st, const LsSpoolRec& s,
   srv.sendContent(buf, w.pos);
 }
 
-static void streamSpools(WebServer& srv, const LsStore* st) {
+static void streamSpools(WebServer& srv, const LsStore* st, bool with_archive) {
   char head[160];
   snprintf(head, sizeof(head),
            "{\"format_version\":%u,\"inventory_id\":\"%s\",\"seq\":%u,\"spools\":[",
@@ -92,7 +93,7 @@ static void streamSpools(WebServer& srv, const LsStore* st) {
   }
   const LsArchiveIndex* arch = localInventoryArchive();
   LsStorage* dev = localInventoryDev();
-  if (arch && dev) {
+  if (with_archive && arch && dev) {
     char* buf = pageBuf();
     for (uint32_t i = 0; buf && i < arch->count; i++) {
       LsSpoolRec sp; LsFilamentRec fil; LsVendorRec ven;
@@ -208,7 +209,7 @@ static String body() {
   h += F(",wipeAsk:"); h += jsStr(T(STR_W_INV_WIPE_ASK));
   h += F(",standAge:"); h += jsStr(T(STR_W_INV_STAND_AGE));
   h += F("};"
-         "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={};"
+         "let IV=[],IF='active',IQ='',IS='id_desc',IMAP={},IV_ARCH=false;"
          "let IST={active:0,seq:0,last_backup:0,now:0,catalog_age:-1,card:false};"
          "function ive(s){const d=document.createElement('div');d.textContent=String(s==null?'':s);"
          "return d.innerHTML.replace(/\\\"/g,'&quot;');}"
@@ -245,11 +246,11 @@ static String body() {
          "bindRows();}"
          "function ivPatch(id,b){"
          "post('/api/inventory/spool?id='+id,JSON.stringify(b)).then(r=>{"
-         "if(r.ok){ivLoad();return;}"
+         "if(r.ok){ivLoad(IV_ARCH);return;}"
          "flash('iv-m',(r.json&&r.json.code==='LS-19')?IM.conf:IM.err,true,5000);"
-         "if(r.json&&r.json.code==='LS-19')ivLoad();});}"
+         "if(r.json&&r.json.code==='LS-19')ivLoad(IV_ARCH);});}"
          "function ivDelete(id){post('/api/inventory/spool/delete?id='+id,'').then(r=>{"
-         "if(r.ok)ivLoad();else flash('iv-m',IM.err,true,5000);});}"
+         "if(r.ok)ivLoad(IV_ARCH);else flash('iv-m',IM.err,true,5000);});}"
          "function ivEdit(s){"
          "const r=$('iv-l').querySelector('[data-row=\"'+s.id+'\"]');if(!r)return;"
          "let h='<div class=\"inrow\" style=\"margin:4px 0 12px\">';"
@@ -291,8 +292,7 @@ static String body() {
          "st+=' | '+(sd>=0?IM.standAge.replace('%d',sd):IM.stand.replace('%s',new Date(IST.standts*1000).toLocaleString()));}"
          "if(IST.archive)st+=' | arch '+IST.archive;"
          "if(IST.errs&&IST.errs.length){st+=' | '+IM.errs+': '+IST.errs.map(e=>e.c+(e.t?' '+new Date(e.t*1000).toLocaleTimeString():'')).join(', ');}"
-         "$('iv-st').textContent=st;"
-         "if(IV.length)ivDraw();});}"
+         "$('iv-st').textContent=st;});}"
          "function ivHist(){"
          "getJson('/api/inventory/history?since=0&limit=50').then(d=>{"
          "if(!d||!d.events)return;"
@@ -300,21 +300,23 @@ static String body() {
          "if(!d.events.length){h.innerHTML='<p class=\"hint\">-</p>';return;}"
          "h.innerHTML=d.events.slice().reverse().map(e=>{"
          "const t=e.time?new Date(e.time*1000).toLocaleString():'';"
-         "const k=e.kind==='weigh'?IM.weigh:IM.change;"
+         "const k=e.kind==='weigh'?IM.weigh:(e.kind==='archived'?IM.arch:(e.kind==='restored'?IM.unarch:IM.change));"
+         "const v=(e.kind==='archived'||e.kind==='restored')?'':Math.round(e.before)+' -> '+Math.round(e.after)+' g';"
          "return '<div class=\"listrow\"><span class=\"nm\">'+ive(t+' '+k+' '+e.key)+'</span>'"
-         "+'<span class=\"sz\">'+ive(Math.round(e.before)+' -> '+Math.round(e.after)+' g')+'</span></div>';"
+         "+'<span class=\"sz\">'+ive(v)+'</span></div>';"
          "}).join('');});}"
-         "function ivLoad(){"
-         "fetch('/api/inventory/list').then(r=>{if(!r.ok)throw new Error();return r.json();})"
+         "function ivLoad(all){if(all)IV_ARCH=true;"
+         "fetch('/api/inventory/list'+(IV_ARCH?'?archived=1':'')).then(r=>{if(!r.ok)throw new Error();return r.json();})"
          ".catch(()=>null).then(d=>{"
          "if(!d){$('iv-l').innerHTML='<p class=\"note\">'+ive(IM.err)+'</p>';return;}"
          "IV=d.spools||[];IMAP={};IV.forEach(s=>{IMAP[s.id]=s;});"
          "ivStatus();ivDraw();});}"
          "if($('iv-q')){"
          "$('iv-q').addEventListener('input',function(){IQ=this.value;ivDraw();});"
-         "$('iv-f').addEventListener('change',function(){IF=this.value;ivDraw();});"
+         "$('iv-f').addEventListener('change',function(){IF=this.value;"
+         "if((IF==='archived'||IF==='all')&&!IV_ARCH){ivLoad(true);return;}ivDraw();});"
          "$('iv-s').addEventListener('change',function(){IS=this.value;ivDraw();});"
-         "$('iv-r').addEventListener('click',ivLoad);"
+         "$('iv-r').addEventListener('click',function(){ivLoad(IV_ARCH);});"
          "$('iv-bs').addEventListener('click',function(){"
          "postFlash('/api/inventory/base',$('iv-base').value,'iv-bm',3000);});"
          "if($('iv-imp')){"
@@ -381,91 +383,50 @@ static String body() {
          "const rep='SpoolmanScale local inventory report\\n'+JSON.stringify(IST);"
          "if(navigator.clipboard)navigator.clipboard.writeText(rep).then(()=>flash('iv-im',IM.copied,false,4000));});"
          "const qp=new URLSearchParams(location.search).get('spool');"
-         "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';}"
-         "ivLoad();ivHist();ivSlots();"
-         "setInterval(()=>{if(!document.hidden){ivLoad();ivHist();}},5000);}");
+         "if(qp){IQ='#'+qp;IF='all';$('iv-q').value=IQ;$('iv-f').value='all';ivLoad(true);}"
+         "else ivLoad();"
+         "ivHist();ivSlots();"
+         "setInterval(()=>{if(!document.hidden){ivStatus();ivHist();}},5000);}");
   h += F("</script>");
   return h;
-}
-
-// Picks the next change after cursor: a record with rev_seq > cursor or a
-// deletion mark with seq > cursor. Returns 0 when there is none.
-struct LsChange {
-  uint32_t seq;
-  uint8_t type;
-  bool del;
-  uint32_t id;
-  char key[LS_KEY_CHARS + 1];
-};
-
-static bool nextChange(const LsStore* st, uint32_t cursor, LsChange* out) {
-  bool found = false;
-  uint32_t best = 0;
-  uint8_t bestType = 0;
-  int bestSlot = -1;
-  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
-    const uint32_t rev = lsRecordRevSeq(&st->spools[i][0]);
-    if (rev > cursor && (!found || rev < best)) { best = rev; found = true; bestType = LS_TYPE_SPOOL; bestSlot = (int)i; }
-  }
-  for (uint32_t i = 0; i < LS_MAX_FILAMENTS; i++) {
-    const uint32_t rev = lsRecordRevSeq(&st->filaments[i][0]);
-    if (rev > cursor && (!found || rev < best)) { best = rev; found = true; bestType = LS_TYPE_FILAMENT; bestSlot = (int)i; }
-  }
-  for (uint32_t i = 0; i < LS_MAX_VENDORS; i++) {
-    const uint32_t rev = lsRecordRevSeq(&st->vendors[i][0]);
-    if (rev > cursor && (!found || rev < best)) { best = rev; found = true; bestType = LS_TYPE_VENDOR; bestSlot = (int)i; }
-  }
-  bool bestDel = false;
-  for (uint16_t j = 0; j < st->marks_count; j++) {
-    const LsDeleteMark& m = st->marks[(st->marks_head + j) % LS_DELETE_MARKS];
-    if (m.seq > cursor && (!found || m.seq < best)) {
-      best = m.seq; found = true; bestType = m.type; bestDel = true; bestSlot = -1;
-    }
-  }
-  if (!found) return false;
-  out->seq = best;
-  out->type = bestType;
-  out->del = bestDel;
-  out->id = 0;
-  out->key[0] = '\0';
-  if (bestDel) {
-    for (uint16_t j = 0; j < st->marks_count; j++) {
-      const LsDeleteMark& m = st->marks[(st->marks_head + j) % LS_DELETE_MARKS];
-      if (m.seq == best && m.type == bestType) {
-        memcpy(out->key, m.ss_key, LS_KEY_CHARS);
-        out->key[LS_KEY_CHARS] = '\0';
-        break;
-      }
-    }
-  } else if (bestType == LS_TYPE_SPOOL) {
-    LsSpoolRec r; (void)lsStoreGetSpool(st, bestSlot, r);
-    out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);
-  } else if (bestType == LS_TYPE_FILAMENT) {
-    LsFilamentRec r; (void)lsStoreGetFilament(st, bestSlot, r);
-    out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);
-  } else {
-    LsVendorRec r; (void)lsStoreGetVendor(st, bestSlot, r);
-    out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);
-  }
-  return true;
 }
 
 static const char* typeName(uint8_t t) {
   return t == LS_TYPE_SPOOL ? "spool" : t == LS_TYPE_FILAMENT ? "filament" : "vendor";
 }
 
+static bool emitArchivedSpool(Jw* w, uint32_t id) {
+  const LsArchiveIndex* arch = localInventoryArchive();
+  LsStorage* dev = localInventoryDev();
+  if (!arch || !dev) return false;
+  const int ai = lsArchiveFindByNumber(arch, id);
+  if (ai < 0) return false;
+  LsSpoolRec s = {}; LsFilamentRec f = {}; LsVendorRec v = {};
+  if (lsStorageArchiveRead(dev, (uint32_t)ai, s, f, v) != LS_OK) return false;
+  s.archived = 1;
+  jwSpool(w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, nullptr);
+  return true;
+}
+
 static void emitChangeData(Jw* w, const LsStore* st, const LsChange& c) {
   if (c.del) { jwRaw(w, "null"); return; }
   if (c.type == LS_TYPE_SPOOL) {
-    const int sl = lsStoreFindSpoolById(st, c.id);
     LsSpoolRec s = {}; LsFilamentRec f = {}; LsVendorRec v = {};
-    if (sl >= 0) (void)lsStoreGetSpool(st, sl, s);
-    const int fs = s.filament_id ? lsStoreFindFilamentById(st, s.filament_id) : -1;
-    if (fs >= 0) (void)lsStoreGetFilament(st, fs, f);
-    if (f.id) {
-      const int vs = lsStoreFindVendorById(st, f.vendor_id);
-      if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
+    const int sl = c.archived ? -1 : lsStoreFindSpoolById(st, c.id);
+    bool ok = false;
+    if (sl >= 0) {
+      ok = lsStoreGetSpool(st, sl, s) == LS_OK;
+      const int fs = s.filament_id ? lsStoreFindFilamentById(st, s.filament_id) : -1;
+      if (fs >= 0) (void)lsStoreGetFilament(st, fs, f);
+      if (f.id) {
+        const int vs = lsStoreFindVendorById(st, f.vendor_id);
+        if (vs >= 0) (void)lsStoreGetVendor(st, vs, v);
+      }
+    } else {
+      ok = emitArchivedSpool(w, c.id);
+      if (ok) return;
     }
+    if (!ok) { jwRaw(w, "null"); return; }
     jwSpool(w, s, f.id ? &f : nullptr, v.id ? &v : nullptr, nullptr);
   } else if (c.type == LS_TYPE_FILAMENT) {
     const int sl = lsStoreFindFilamentById(st, c.id);
@@ -491,9 +452,10 @@ static void routes(WebServer& srv) {
     localInventoryLock();
     const LsStore* st = localInventoryStore();
     if (!st) { localInventoryUnlock(); srv.send(503, "application/json", "{\"error\":\"not ready\"}"); return; }
+    const bool with_archive = srv.hasArg("archived") && srv.arg("archived") == "1";
     srv.setContentLength(CONTENT_LENGTH_UNKNOWN);
     srv.send(200, "application/json", "");
-    streamSpools(srv, st);
+    streamSpools(srv, st, with_archive);
     localInventoryUnlock();
   });
 
@@ -587,7 +549,7 @@ static void routes(WebServer& srv) {
       size_t bytes = 0;
       while (buf && emitted < limit && bytes < 24576) {
         LsChange c;
-        if (!nextChange(st, cursor, &c)) break;
+        if (!lsStoreNextChange(st, localInventoryArchive(), cursor, &c)) break;
         Jw w; jwInit(&w, buf, INV_PAGE_BUF);
         jwCh(&w, '{');
         jwStr(&w, "seq"); jwCh(&w, ':'); jwU(&w, c.seq); jwCh(&w, ',');
@@ -608,7 +570,7 @@ static void routes(WebServer& srv) {
       }
       if (emitted == limit) {
         LsChange peek;
-        more = nextChange(st, cursor, &peek);
+        more = lsStoreNextChange(st, localInventoryArchive(), cursor, &peek);
       }
       if (!more && cursor < seq) cursor = seq;
       snprintf(small, sizeof(small), "],\"more\":%s,\"to_seq\":%u}", more ? "true" : "false",
@@ -800,7 +762,7 @@ static void routes(WebServer& srv) {
           "%s{\"seq\":%u,\"time\":%u,\"key\":\"%s\",\"source\":%u,"
           "\"kind\":\"%s\",\"field_id\":%u,\"before\":%.2f,\"after\":%.2f}",
           first ? "" : ",", (unsigned)e.seq, (unsigned)e.time, e.ss_key,
-          (unsigned)e.source, e.kind == LS_HIST_WEIGH ? "weigh" : "change",
+          (unsigned)e.source, lsHistoryKindName(e.kind),
           (unsigned)e.field_id, (double)e.before, (double)e.after);
       if (n <= 0 || (size_t)n >= sizeof(item)) continue;
       srv.sendContent(item, (size_t)n);

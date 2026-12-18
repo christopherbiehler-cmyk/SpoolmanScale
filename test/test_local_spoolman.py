@@ -215,6 +215,26 @@ int main() {
   call(ctx, "PATCH", "/api/v1/spool/12", nullptr, "{\"remaining_weight\":1,\"rev_seq\":0}", out, sizeof(out));
   lsSpoolmanLastError(ctx, code);
   assert(strcmp(code, "LS-19") == 0);
+  // 400 active spools full: create answers 422 LS-09 and does not consume a seq
+  {
+    static LsStore full;
+    lsStoreInit(&full, "7K3M9QPX", 0);
+    for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+      LsSpoolRec x = {};
+      x.id = i + 1;
+      lsKeyMake((uint64_t)i + 1, x.ss_key);
+      x.filament_id = 3;
+      assert(lsStoreAddSpool(&full, x) == LS_OK);
+    }
+    LsSpoolmanCtx fctx = ctx;
+    fctx.store = &full;
+    const uint32_t before = full.seq;
+    assert(call(fctx, "POST", "/api/v1/spool", nullptr, "{\"filament_id\":3}", out, sizeof(out)) == 422);
+    assert(strstr(out, "LS-09") != nullptr);
+    assert(full.seq == before);
+    lsSpoolmanLastError(fctx, code);
+    assert(strcmp(code, "LS-09") == 0);
+  }
   return 0;
 }
 '''

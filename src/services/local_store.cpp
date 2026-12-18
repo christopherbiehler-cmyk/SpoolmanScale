@@ -147,24 +147,24 @@ static bool tagMatches(const char* stored, uint8_t qlen, const uint8_t* q) {
   const uint8_t tlen = lsUidPack(stored, t);
   return tlen != 0 && tlen == qlen && memcmp(t, q, qlen) == 0;
 }
-
+// Raw spool layout from lsSpoolEncode: tag_count at 61, tag uid at 63.
 int lsStoreFindSpoolByTag(const LsStore* s, const char* uid) {
   if (!s) return -1;
   uint8_t q[LS_UID_PACK_BYTES];
   const uint8_t qlen = lsUidPack(uid, q);
-  if (qlen == 0) return -1;
+  if (!qlen) return -1;
   for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
     const uint8_t* rec = s->spools[i];
-    if (lsRecordEmpty(rec)) continue;
-    LsSpoolRec sp;
-    if (lsSpoolDecode(rec, LS_SPOOL_RECORD_BYTES, sp) != LS_OK) continue;
-    for (uint8_t k = 0; k < sp.tag_count && k < LS_MAX_TAGS_PER_SPOOL; k++) {
-      if (tagMatches(sp.tags[k].uid, qlen, q)) return (int)i;
+    if (lsRecordEmpty(rec) || rec[LS_REC_OFF_TYPE] != LS_TYPE_SPOOL) continue;
+    const uint8_t tc = rec[61] > LS_MAX_TAGS_PER_SPOOL ? LS_MAX_TAGS_PER_SPOOL : rec[61];
+    for (uint8_t k = 0; k < tc; k++) {
+      char stored[LS_TAG_UID_CHARS];
+      memcpy(stored, rec + 63 + (size_t)k * (1 + LS_TAG_UID_CHARS), LS_UID_CHARS_MAX + 1);
+      if (tagMatches(stored, qlen, q)) return (int)i;
     }
   }
   return -1;
 }
-
 int lsStoreFindFieldDef(const LsStore* s, uint8_t target, const char* key) {
   if (!s || !key) return -1;
   for (uint32_t i = 0; i < LS_MAX_FIELD_DEFS; i++) {
@@ -441,6 +441,15 @@ static bool markHas(const LsStore* s, uint8_t type, uint32_t seq) {
   return false;
 }
 
+static bool markHasKeySeq(const LsStore* s, uint8_t type, const char* key, uint32_t seq) {
+  for (uint16_t i = 0; i < s->marks_count; i++) {
+    const LsDeleteMark* m = &s->marks[i];
+    if (m->type == type && m->seq == seq && key &&
+        strncmp(m->ss_key, key, LS_KEY_CHARS) == 0) return true;
+  }
+  return false;
+}
+
 // A record deleted at a later seq must not come back when an older create
 // entry of the buffer is replayed.
 static bool markLaterFor(const LsStore* s, uint8_t type, const char* key, uint32_t seq) {
@@ -571,6 +580,106 @@ static LsStatus addNewRecord(LsStore* s, const LsEntryView& view, uint8_t target
   return LS_ERR_BAD_ARG;
 }
 
+// LS_ENTRY_ARCHIVE: frees the active slot without a deletion mark.
+static LsStatus applyArchiveEntry(LsStore* s, const LsEntryView& view) {
+  if (view.payload_len != 5 || view.payload[0] != LS_TYPE_SPOOL) return LS_ERR_CORRUPT;
+  const int slot = lsStoreFindSpoolById(s, lsGetU32(view.payload + 1));
+  if (slot < 0) return LS_OK;
+  LsSpoolRec rec;
+  if (lsStoreGetSpool(s, slot, rec) == LS_OK && rec.rev_seq > view.seq) return LS_OK;
+  memset(s->spools[slot], 0, LS_SPOOL_RECORD_BYTES);
+  return LS_OK;
+}
+// LS_ENTRY_RESTORE: optional missing vendor/filament + restored spool, atomic.
+static LsStatus applyRestoreEntry(LsStore* s, const LsEntryView& view) {
+  const uint8_t* p = view.payload;
+  const size_t len = view.payload_len;
+  if (len < LS_RESTORE_OFF_RECORDS) return LS_ERR_CORRUPT;
+  const uint8_t flags = p[LS_RESTORE_OFF_FLAGS];
+  if (flags & ~(LS_RESTORE_FLAG_VENDOR | LS_RESTORE_FLAG_FILAMENT)) return LS_ERR_CORRUPT;
+  const uint32_t vseq = lsGetU32(p + LS_RESTORE_OFF_VENDOR_SEQ);
+  const uint32_t fseq = lsGetU32(p + LS_RESTORE_OFF_FIL_SEQ);
+  size_t pos = LS_RESTORE_OFF_RECORDS;
+  LsVendorRec ven = {}; LsFilamentRec fil = {}; LsSpoolRec sp = {};
+  const bool haveV = (flags & LS_RESTORE_FLAG_VENDOR) != 0, haveF = (flags & LS_RESTORE_FLAG_FILAMENT) != 0;
+  if (haveV) {
+    if (len < pos + LS_VENDOR_RECORD_BYTES || lsVendorDecode(p + pos, LS_VENDOR_RECORD_BYTES, ven) != LS_OK) return LS_ERR_CORRUPT;
+    pos += LS_VENDOR_RECORD_BYTES;
+  }
+  if (haveF) {
+    if (len < pos + LS_FILAMENT_RECORD_BYTES || lsFilamentDecode(p + pos, LS_FILAMENT_RECORD_BYTES, fil) != LS_OK) return LS_ERR_CORRUPT;
+    pos += LS_FILAMENT_RECORD_BYTES;
+  }
+  if (len != pos + LS_SPOOL_RECORD_BYTES || lsSpoolDecode(p + pos, LS_SPOOL_RECORD_BYTES, sp) != LS_OK)
+    return LS_ERR_CORRUPT;
+  const int exSpool = lsStoreFindSpoolById(s, sp.id);
+  bool replaceSpool = true;
+  int sSlot = exSpool;
+  if (exSpool >= 0) {
+    LsSpoolRec cur;
+    // A stand written during the restore may carry the newer spool but still
+    // miss the vendor/filament pieces written before the restore (C-11).
+    if (lsStoreGetSpool(s, exSpool, cur) == LS_OK && cur.rev_seq >= view.seq) replaceSpool = false;
+  }
+  const bool addV = haveV && ven.id && lsStoreFindVendorById(s, ven.id) < 0,
+             addF = haveF && fil.id && lsStoreFindFilamentById(s, fil.id) < 0;
+  int vSlot = -1, fSlot = -1;
+  if (addV) {
+    if (lsStoreKeyTaken(s, ven.ss_key)) return LS_ERR_DUPLICATE;
+    vSlot = freeSlot(&s->vendors[0][0], LS_VENDOR_RECORD_BYTES, LS_MAX_VENDORS);
+    if (vSlot < 0) return LS_ERR_LIMIT;
+  }
+  if (addF) {
+    if (lsStoreKeyTaken(s, fil.ss_key)) return LS_ERR_DUPLICATE;
+    fSlot = freeSlot(&s->filaments[0][0], LS_FILAMENT_RECORD_BYTES, LS_MAX_FILAMENTS);
+    if (fSlot < 0) return LS_ERR_LIMIT;
+  }
+  if (replaceSpool && sSlot < 0) {
+    if (lsStoreKeyTaken(s, sp.ss_key)) return LS_ERR_DUPLICATE;
+    sSlot = freeSlot(&s->spools[0][0], LS_SPOOL_RECORD_BYTES, LS_MAX_ACTIVE_SPOOLS);
+    if (sSlot < 0) return LS_ERR_LIMIT;
+  }
+  uint8_t vrec[LS_VENDOR_RECORD_BYTES], frec[LS_FILAMENT_RECORD_BYTES], srec[LS_SPOOL_RECORD_BYTES];
+  if (addV) { ven.rev_seq = vseq ? vseq : view.seq; if (lsVendorEncode(ven, vrec, sizeof(vrec)) != LS_OK) return LS_ERR_CORRUPT; }
+  if (addF) { fil.rev_seq = fseq ? fseq : view.seq; if (lsFilamentEncode(fil, frec, sizeof(frec)) != LS_OK) return LS_ERR_CORRUPT; }
+  if (replaceSpool) { sp.archived = 0; sp.rev_seq = view.seq; if (lsSpoolEncode(sp, srec, sizeof(srec)) != LS_OK) return LS_ERR_CORRUPT; }
+  if (addV) memcpy(&s->vendors[vSlot][0], vrec, sizeof(vrec));
+  if (addF) memcpy(&s->filaments[fSlot][0], frec, sizeof(frec));
+  if (replaceSpool) { memcpy(&s->spools[sSlot][0], srec, sizeof(srec)); lsStoreNoteSpoolNumber(s, sp.id); }
+  return LS_OK;
+}
+// LS_ENTRY_DELETE_KEY: deletion mark for a record no longer in the active store.
+static LsStatus applyDeleteKeyEntry(LsStore* s, const LsEntryView& view) {
+  if (view.payload_len < 9) return LS_ERR_CORRUPT;
+  const uint8_t target = view.payload[0];
+  if (target != LS_TYPE_SPOOL && target != LS_TYPE_FILAMENT && target != LS_TYPE_VENDOR) return LS_ERR_BAD_ARG;
+  char key[LS_KEY_CHARS + 1u];
+  memcpy(key, view.payload + 1, LS_KEY_CHARS); key[LS_KEY_CHARS] = '\0';
+  if (!markHasKeySeq(s, target, key, view.seq)) markAdd(s, target, key, view.seq);
+  return LS_OK;
+}
+// Compact new spool: key + FIELDS payload (target/id/count/TLVs).
+static LsStatus applyNewSpoolFieldsEntry(LsStore* s, const LsEntryView& view) {
+  if (view.payload_len < 15 || view.payload[LS_KEY_CHARS] != LS_TYPE_SPOOL) return LS_ERR_CORRUPT;
+  char key[LS_KEY_CHARS + 1u];
+  memcpy(key, view.payload, LS_KEY_CHARS); key[LS_KEY_CHARS] = '\0';
+  if (!lsKeyValid(key)) return LS_ERR_CORRUPT;
+  LsEntryView pv = view;
+  pv.payload = view.payload + LS_KEY_CHARS; pv.payload_len = (uint16_t)(view.payload_len - LS_KEY_CHARS);
+  LsSpoolRec r = {};
+  r.id = lsGetU32(pv.payload + 1); memcpy(r.ss_key, key, LS_KEY_CHARS);
+  LsStatus st = applyFieldList(pv, lsGetU16(pv.payload + 5), nullptr, nullptr, &r);
+  if (st != LS_OK) return st; r.rev_seq = view.seq;
+  const int ex = lsStoreFindSpoolById(s, r.id);
+  if (ex >= 0) return lsSpoolEncode(r, s->spools[ex], LS_SPOOL_RECORD_BYTES);
+  if (markLaterFor(s, LS_TYPE_SPOOL, key, view.seq)) return LS_OK;
+  if (lsStoreKeyTaken(s, key)) return LS_ERR_DUPLICATE;
+  const int slot = freeSlot(&s->spools[0][0], LS_SPOOL_RECORD_BYTES, LS_MAX_ACTIVE_SPOOLS);
+  if (slot < 0) return LS_ERR_LIMIT;
+  st = lsSpoolEncode(r, s->spools[slot], LS_SPOOL_RECORD_BYTES);
+  if (st == LS_OK) lsStoreNoteSpoolNumber(s, r.id);
+  return st;
+}
 LsStatus lsStoreApplyEntry(LsStore* s, const uint8_t* entry, size_t len) {
   if (!s) return LS_ERR_BAD_ARG;
   LsEntryView view;
@@ -596,6 +705,14 @@ LsStatus lsStoreApplyEntry(LsStore* s, const uint8_t* entry, size_t len) {
     if (slot >= LS_CONSUMER_SLOTS) return LS_ERR_BAD_ARG;
     s->consumers[slot].ack_seq = lsGetU32(view.payload + 1);
     st = LS_OK;
+  } else if (view.type == LS_ENTRY_ARCHIVE) {
+    st = applyArchiveEntry(s, view);
+  } else if (view.type == LS_ENTRY_RESTORE) {
+    st = applyRestoreEntry(s, view);
+  } else if (view.type == LS_ENTRY_DELETE_KEY) {
+    st = applyDeleteKeyEntry(s, view);
+  } else if (view.type == LS_ENTRY_NEW_SPOOL_FIELDS) {
+    st = applyNewSpoolFieldsEntry(s, view);
   } else {
     st = LS_ERR_BAD_ARG;
   }
@@ -620,6 +737,21 @@ static void indexEntryFromSpool(const LsSpoolRec& spool, LsArchiveIndexEntry* e)
     e->tag_len[i] = len;
     if (len) memcpy(e->tags[i], packed, len);
   }
+  lsArchiveIndexSeal(e);
+}
+
+void lsArchiveIndexSeal(LsArchiveIndexEntry* e) {
+  if (!e) return;
+  memset(e->reserved, 0, sizeof(e->reserved));
+  e->reserved[4] = 0xA5;
+  lsPutU32(e->reserved, lsCrc32(e, offsetof(LsArchiveIndexEntry, reserved)));
+}
+
+bool lsArchiveIndexEntryValid(const LsArchiveIndexEntry* e) {
+  if (!e) return false;
+  // Entries written before the reserved bytes carried a seal stay valid.
+  if (e->reserved[4] != 0xA5) return true;
+  return lsGetU32(e->reserved) == lsCrc32(e, offsetof(LsArchiveIndexEntry, reserved));
 }
 
 void lsArchiveInit(LsArchiveIndex* a) {

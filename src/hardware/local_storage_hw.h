@@ -119,6 +119,8 @@ struct LocalStatusInfo {
   uint8_t error_count;
 };
 LocalStatusInfo localInventoryStatus();
+// Last LS error code from the local emulator, empty when none.
+void localInventoryLastErrorCode(char out[6]);
 bool localInventorySetAck(uint32_t seq, const char* name);
 // Test build: corrupt the active catalog header to force LS-11.
 bool localStorageTestCorruptCatalog();
@@ -134,6 +136,11 @@ LsStatus localInventoryImportFile(const char* path, char* err, size_t err_size);
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status);
+// Archive helper checks for the weiche (local_archive_hw.cpp): N-10 stale
+// rev_seq (409 LS-19) and preflight before a combined patch (LS-18 etc).
+int localArchiveConflict(uint32_t id, const uint8_t* body, size_t len,
+                         char* out, size_t n);
+int localArchivePreflight(uint32_t id, char* out, size_t n);
 
 // Active (non archived) spool count for the connection screen.
 int32_t localStorageActiveSpoolCount();

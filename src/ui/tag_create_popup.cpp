@@ -10,10 +10,12 @@
 // backend_api.h brings ArduinoJson, whose templates have a parameter T:
 // before lang.h, which defines T().
 #include "services/backend_api.h"
+#include "services/backend_profiles.h"
 #include "ui/spoolman_lookup.h"
 #include "app/app_state.h"
 #include "app/backend_switch.h"
 #include "app_config.h"
+#include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "lang.h"
 #include "services/density_rules.h"
@@ -714,7 +716,10 @@ static void runCreate() {
     snprintf(buf, sizeof(buf), T(STR_TAGNEW_FILAMENT_ONLY), r.filament_id, code);
   } else {
     s_plan_stale = true;
-    snprintf(buf, sizeof(buf), T(STR_TAGNEW_CREATE_FAIL), code);
+    char le[6] = "";
+    if (code == 422 && backendProfileIsLocal()) localInventoryLastErrorCode(le);
+    if (strcmp(le, "LS-09") == 0) snprintf(buf, sizeof(buf), "%s", T(STR_TAGNEW_CREATE_FULL));
+    else snprintf(buf, sizeof(buf), T(STR_TAGNEW_CREATE_FAIL), code);
   }
   showStatus(buf, UI_COL_BAD_TEXT, true);
 }

@@ -18,7 +18,7 @@ bool localExportHistory(void* ctx, LsExportSink sink, void* sink_ctx) {
         "%s{\"seq\":%u,\"time\":%u,\"key\":\"%s\",\"source\":%u,"
         "\"kind\":\"%s\",\"field_id\":%u,\"before\":%.2f,\"after\":%.2f}",
         first ? "" : ",", (unsigned)e.seq, (unsigned)e.time, e.ss_key,
-        (unsigned)e.source, e.kind == LS_HIST_WEIGH ? "weigh" : "change",
+        (unsigned)e.source, lsHistoryKindName(e.kind),
         (unsigned)e.field_id, (double)e.before, (double)e.after);
     if (n <= 0 || (size_t)n >= sizeof(item)) continue;
     if (!sink(sink_ctx, item, (size_t)n)) return false;

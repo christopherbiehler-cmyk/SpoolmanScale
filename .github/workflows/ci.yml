@@ -207,6 +207,10 @@ jobs:
         run: python3 test/test_local_catalog.py
       - name: Test local archive operations
         run: python3 test/test_local_archive.py
+      - name: Test local archive upserts, limits and history
+        run: python3 test/test_local_archive_ops.py
+      - name: Test local archive power failure at every write step
+        run: python3 test/test_local_archive_powerfail.py
       - name: Test local import
         run: python3 test/test_local_import.py
       - name: Test local Spoolman emulator

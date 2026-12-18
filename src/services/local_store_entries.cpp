@@ -310,6 +310,13 @@ LsStatus lsHistoryDecode(const uint8_t* in, size_t len, LsHistoryEvent& out) {
   return LS_OK;
 }
 
+const char* lsHistoryKindName(uint8_t kind) {
+  if (kind == LS_HIST_WEIGH) return "weigh";
+  if (kind == LS_HIST_ARCHIVED) return "archived";
+  if (kind == LS_HIST_RESTORED) return "restored";
+  return "change";
+}
+
 void lsHistoryInit(LsHistoryFile* f, uint8_t* mem, uint32_t capacity) {
   if (!f) return;
   f->mem = mem;

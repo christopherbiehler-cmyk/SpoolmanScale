@@ -15,6 +15,10 @@
 bool lsBodyArchived(const uint8_t* body, size_t len, bool* want);
 // True when the PATCH body carries fields besides archived and rev_seq.
 bool lsBodyHasOtherFields(const uint8_t* body, size_t len);
+// Reads rev_seq from a PATCH body (N-10 conflict protection).
+bool lsBodyRevSeqValue(const uint8_t* body, size_t len, uint32_t* out);
+// Copies body without the rev_seq member; returns 0 when it is absent.
+size_t lsStripRevSeq(const uint8_t* body, size_t len, char* out, size_t n);
 // Copies body without the archived member; returns the length (0 when absent).
 size_t lsStripArchived(const uint8_t* body, size_t len, char* out, size_t n);
 // Stores a consumer ack as an LS_ENTRY_ACK journal entry (caller holds the lock).

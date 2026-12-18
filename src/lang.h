@@ -2352,6 +2352,7 @@ enum StringID {
   STR_ARCH_TAG_MSG,     // Archived-tag dialog: message, %d spool number, %s date
   STR_ARCH_TAG_RESTORE, // Archived-tag dialog: restore the spool
   STR_ARCH_TAG_NEW,     // Archived-tag dialog: create a new spool instead
+  STR_TAGNEW_CREATE_FULL, // 400 active spools full, create refused
   STR_COUNT
 };
 

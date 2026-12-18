@@ -4,8 +4,10 @@
 #include <stdlib.h>
 #include <initializer_list>
 #include <string.h>
+#include <time.h>
 
 #include "services/local_spoolman_json.h"
+#include "services/local_store_internal.h"
 
 bool lsBodyArchived(const uint8_t* body, size_t len, bool* want) {
   if (!body || len < 10) return false;
@@ -31,6 +33,23 @@ bool lsBodyHasOtherFields(const uint8_t* body, size_t len) {
   return false;
 }
 
+bool lsBodyRevSeqValue(const uint8_t* body, size_t len, uint32_t* out) {
+  if (!body || !out || len < 8) return false;
+  const char* b = (const char*)body;
+  const char* p = strstr(b, "\"rev_seq\"");
+  if (!p) return false;
+  p += 9;
+  while (*p == ' ' || *p == '\t') p++;
+  if (*p != ':') return false;
+  p++;
+  while (*p == ' ' || *p == '\t') p++;
+  char* end = nullptr;
+  const unsigned long v = strtoul(p, &end, 10);
+  if (end == p) return false;
+  *out = (uint32_t)v;
+  return true;
+}
+
 size_t lsStripArchived(const uint8_t* body, size_t len, char* out, size_t n) {
   if (!body || !out || n < 2) return 0;
   const char* b = (const char*)body;
@@ -42,6 +61,30 @@ size_t lsStripArchived(const uint8_t* body, size_t len, char* out, size_t n) {
   const char* end = colon + 1;
   while (end < b + len && (*end == ' ' || *end == '\t')) end++;
   while (end < b + len && strchr("truefals", *end)) end++;
+  const char* copy_end = end;
+  if (copy_end < b + len && *copy_end == ',') copy_end++;
+  else if (start > b && *(start - 1) == ',') start--;
+  size_t head = (size_t)(start - b);
+  if (head >= n) head = n - 1;
+  memcpy(out, b, head);
+  size_t tail = (size_t)((b + len) - copy_end);
+  if (head + tail >= n) tail = n - head - 1;
+  memcpy(out + head, copy_end, tail);
+  out[head + tail] = '\0';
+  return head + tail;
+}
+
+size_t lsStripRevSeq(const uint8_t* body, size_t len, char* out, size_t n) {
+  if (!body || !out || n < 2 || len < 8) return 0;
+  const char* b = (const char*)body;
+  const char* p = strstr(b, "\"rev_seq\"");
+  if (!p) return 0;
+  const char* colon = strchr(p + 9, ':');
+  if (!colon) return 0;
+  const char* start = p;
+  const char* end = colon + 1;
+  while (end < b + len && (*end == ' ' || *end == '\t')) end++;
+  while (end < b + len && (strchr("-0123456789.eE+", *end) || *end == ' ')) end++;
   const char* copy_end = end;
   if (copy_end < b + len && *copy_end == ',') copy_end++;
   else if (start > b && *(start - 1) == ',') start--;
@@ -85,27 +128,111 @@ static int archErr(char* out, size_t n, int http, const char* code, const char* 
   return http;
 }
 
-static bool appendEntry(LsStorage* dev, uint8_t type, const uint8_t* rec, size_t rec_len) {
-  LsStore* st = dev->store;
-  const uint32_t seq = lsStoreNextSeq(st);
+static int archErrField(char* out, size_t n, const char* code,
+                        const char* msg, const char* field) {
+  snprintf(out, n, "{\"message\":\"%s\",\"code\":\"%s\",\"field\":\"%s\"}", msg, code, field);
+  return 422;
+}
+
+struct ArchOut { char* out; size_t n; };
+struct ArchSlice { const uint8_t* p; uint16_t len; };
+
+// Appends one journal entry (and applies it to the store). Returns 0 or an
+// HTTP status with the JSON error already in o.out.
+static int journalCommit(LsStorage* dev, uint8_t type, uint32_t seq,
+                         ArchSlice pay, ArchOut o) {
+  if (!lsStorageJournalHasRoom(dev, LS_ENTRY_OVERHEAD + pay.len))
+    return archErr(o.out, o.n, 503, "LS-05", "buffer full");
+  uint8_t* ent = (uint8_t*)malloc(LS_ENTRY_OVERHEAD + pay.len);
+  if (!ent) return archErr(o.out, o.n, 500, "LS-14", "no memory");
   LsEntryView ev = {};
   ev.type = type;
   ev.seq = seq;
-  snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", st->inventory_id);
-  ev.payload = rec;
-  ev.payload_len = (uint16_t)rec_len;
-  uint8_t ent[LS_ENTRY_OVERHEAD + LS_SPOOL_RECORD_BYTES];
-  const size_t elen = lsEntryEncode(ev, ent, sizeof(ent));
-  if (!elen) return false;
-  if (lsStorageJournalAppend(dev, ent, elen) != LS_OK) return false;
-  return lsStoreApplyEntry(dev->store, ent, elen) == LS_OK;
+  snprintf(ev.inventory_id, sizeof(ev.inventory_id), "%s", dev->store->inventory_id);
+  ev.payload = pay.p;
+  ev.payload_len = pay.len;
+  const size_t elen = lsEntryEncode(ev, ent, LS_ENTRY_OVERHEAD + pay.len);
+  LsStatus jst = elen ? lsStorageJournalAppend(dev, ent, elen) : LS_ERR_BAD_ARG;
+  if (jst == LS_OK) jst = lsStoreApplyEntry(dev->store, ent, elen);
+  free(ent);
+  if (jst == LS_OK) return 0;
+  if (jst == LS_ERR_FULL) return archErr(o.out, o.n, 503, "LS-05", "buffer full");
+  return archErr(o.out, o.n, 500, "LS-14", "commit failed");
+}
+
+static uint32_t wallSeconds() {
+  const time_t t = time(nullptr);
+  return t > 1000000000 ? (uint32_t)t : 0;
+}
+
+static void addHistory(LsStorage* dev, const char* key, uint32_t seq, uint8_t kind) {
+  LsHistoryEvent e = {};
+  e.seq = seq;
+  e.time = wallSeconds();
+  snprintf(e.ss_key, sizeof(e.ss_key), "%s", key ? key : "");
+  e.source = LS_SOURCE_WEB;
+  e.kind = kind;
+  e.field_id = LS_FID_ARCHIVED;
+  e.before = kind == LS_HIST_RESTORED ? 1.0f : 0.0f;
+  e.after = kind == LS_HIST_RESTORED ? 0.0f : 1.0f;
+  if (lsStorageHistoryAppend(dev, e)) return;
+  if (lsStorageHistoryRollover(dev)) (void)lsStorageHistoryAppend(dev, e);
+}
+
+static bool freeVendorSlot(const LsStore* s) {
+  for (uint32_t i = 0; i < LS_MAX_VENDORS; i++)
+    if (lsRecordEmpty(&s->vendors[i][0])) return true;
+  return false;
+}
+static bool freeFilamentSlot(const LsStore* s) {
+  for (uint32_t i = 0; i < LS_MAX_FILAMENTS; i++)
+    if (lsRecordEmpty(&s->filaments[i][0])) return true;
+  return false;
+}
+static bool freeSpoolSlot(const LsStore* s) {
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++)
+    if (lsRecordEmpty(&s->spools[i][0])) return true;
+  return false;
+}
+
+static bool activeSpoolHasTag(const LsStore* st, const char* uid) {
+  uint8_t q[LS_UID_PACK_BYTES];
+  const uint8_t qlen = lsUidPack(uid, q);
+  if (!qlen) return false;
+  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
+    LsSpoolRec sp;
+    if (lsStoreGetSpool(st, (int)i, sp) != LS_OK) continue;
+    for (uint8_t t = 0; t < sp.tag_count && t < LS_MAX_TAGS_PER_SPOOL; t++) {
+      uint8_t a[LS_UID_PACK_BYTES];
+      const uint8_t len = lsUidPack(sp.tags[t].uid, a);
+      if (len == qlen && len && memcmp(a, q, len) == 0) return true;
+    }
+  }
+  return false;
+}
+
+// Drops tags whose UID now belongs to an active spool (F7 draft: restore
+// without the tag and report it in the response).
+static void filterRestoreTags(LsSpoolRec* sp, const LsStore* st, bool* conflict) {
+  LsTag kept[LS_MAX_TAGS_PER_SPOOL];
+  uint8_t n = 0;
+  *conflict = false;
+  for (uint8_t i = 0; i < sp->tag_count && i < LS_MAX_TAGS_PER_SPOOL; i++) {
+    if (activeSpoolHasTag(st, sp->tags[i].uid)) { *conflict = true; continue; }
+    kept[n++] = sp->tags[i];
+  }
+  memset(sp->tags, 0, sizeof(sp->tags));
+  if (n) memcpy(sp->tags, kept, (size_t)n * sizeof(LsTag));
+  sp->tag_count = n;
 }
 
 static int archiveOne(LsStorage* dev, uint32_t id, char* out, size_t n) {
   LsStore* store = dev->store;
   const int slot = lsStoreFindSpoolById(store, id);
   if (slot < 0) return archErr(out, n, 404, "", "not found");
-  LsSpoolRec sp; LsFilamentRec fil = {}; LsVendorRec ven = {};
+  if (dev->archive->count >= LS_MAX_ARCHIVE_SPOOLS)
+    return archErr(out, n, 422, "LS-18", "archive full");
+  LsSpoolRec sp = {}; LsFilamentRec fil = {}; LsVendorRec ven = {};
   (void)lsStoreGetSpool(store, slot, sp);
   const int fs = lsStoreFindFilamentById(store, sp.filament_id);
   if (fs >= 0) (void)lsStoreGetFilament(store, fs, fil);
@@ -113,51 +240,166 @@ static int archiveOne(LsStorage* dev, uint32_t id, char* out, size_t n) {
     const int vs = lsStoreFindVendorById(store, fil.vendor_id);
     if (vs >= 0) (void)lsStoreGetVendor(store, vs, ven);
   }
+  if (lsArchiveFindByNumber(dev->archive, id) >= 0 ||
+      lsArchiveKeyTaken(dev->archive, sp.ss_key))
+    return archErr(out, n, 409, "", "already archived");
+  if (!lsStorageJournalHasRoom(dev, LS_ENTRY_OVERHEAD + 5))
+    return archErr(out, n, 503, "LS-05", "buffer full");
+  const uint32_t seq = lsStoreNextSeq(store);
+  sp.rev_seq = seq;
   sp.archived = 1;
   const LsStatus ast = lsStorageArchiveAdd(dev, sp, fil, ven);
   if (ast == LS_ERR_ARCHIVE_FULL) return archErr(out, n, 422, "LS-18", "archive full");
   if (ast == LS_ERR_DUPLICATE) return archErr(out, n, 409, "", "already archived");
   if (ast != LS_OK) return archErr(out, n, 500, "LS-14", "archive write");
-  uint8_t pay[8];
+  uint8_t pay[5];
   lsPayloadDelete(LS_TYPE_SPOOL, id, pay);
-  if (!appendEntry(dev, LS_ENTRY_DELETE, pay, 5)) return archErr(out, n, 500, "LS-14", "commit failed");
+  const int cc = journalCommit(dev, LS_ENTRY_ARCHIVE, seq, { pay, 5 }, { out, n });
+  if (cc) {
+    // The archive index already holds the new record; roll it back so a
+    // failed journal commit leaves the spool active as before.
+    (void)lsStorageArchiveRemove(dev, dev->archive->count - 1);
+    return cc;
+  }
+  addHistory(dev, sp.ss_key, seq, LS_HIST_ARCHIVED);
   snprintf(out, n, "{\"id\":%u,\"archived\":true}", (unsigned)id);
   return 200;
 }
 
+struct RestoreData {
+  LsVendorRec ven;
+  LsFilamentRec fil;
+  LsSpoolRec sp;
+  uint32_t vseq;
+  uint32_t fseq;
+  bool needVen;
+  bool needFil;
+};
+
+static int restorePayload(const RestoreData& d, uint8_t** out_pay, uint16_t* out_len) {
+  const uint16_t plen = (uint16_t)(LS_RESTORE_OFF_RECORDS +
+      (d.needVen ? LS_VENDOR_RECORD_BYTES : 0) +
+      (d.needFil ? LS_FILAMENT_RECORD_BYTES : 0) + LS_SPOOL_RECORD_BYTES);
+  uint8_t* pay = (uint8_t*)malloc(plen);
+  if (!pay) return -1;
+  pay[LS_RESTORE_OFF_FLAGS] = (d.needVen ? LS_RESTORE_FLAG_VENDOR : 0) |
+                              (d.needFil ? LS_RESTORE_FLAG_FILAMENT : 0);
+  lsPutU32(pay + LS_RESTORE_OFF_VENDOR_SEQ, d.vseq);
+  lsPutU32(pay + LS_RESTORE_OFF_FIL_SEQ, d.fseq);
+  size_t pos = LS_RESTORE_OFF_RECORDS;
+  if (d.needVen) {
+    if (lsVendorEncode(d.ven, pay + pos, LS_VENDOR_RECORD_BYTES) != LS_OK) { free(pay); return -1; }
+    pos += LS_VENDOR_RECORD_BYTES;
+  }
+  if (d.needFil) {
+    if (lsFilamentEncode(d.fil, pay + pos, LS_FILAMENT_RECORD_BYTES) != LS_OK) { free(pay); return -1; }
+    pos += LS_FILAMENT_RECORD_BYTES;
+  }
+  if (lsSpoolEncode(d.sp, pay + pos, LS_SPOOL_RECORD_BYTES) != LS_OK) { free(pay); return -1; }
+  *out_pay = pay;
+  *out_len = plen;
+  return 0;
+}
+
+struct RestorePlan {
+  int idx;
+  uint32_t seq;
+  uint8_t tag_count;
+  bool tag_conflict;
+  uint8_t* pay;
+  uint16_t plen;
+};
+
+static int restorePrepare(LsStorage* dev, uint32_t id, RestorePlan* plan,
+                          char* out, size_t n) {
+  LsStore* store = dev->store;
+  const int idx = lsArchiveFindByNumber(dev->archive, id);
+  if (idx < 0) return archErr(out, n, 404, "", "not archived");
+  LsSpoolRec sp = {}; LsFilamentRec fil = {}; LsVendorRec ven = {};
+  if (lsStorageArchiveRead(dev, (uint32_t)idx, sp, fil, ven) != LS_OK)
+    return archErr(out, n, 500, "LS-14", "archive read");
+  if (!freeSpoolSlot(store)) return archErr(out, n, 422, "LS-09", "400 active spools");
+  const bool needFil = fil.id && lsStoreFindFilamentById(store, fil.id) < 0;
+  const bool needVen = ven.id && lsStoreFindVendorById(store, ven.id) < 0;
+  if (needFil && !freeFilamentSlot(store))
+    return archErrField(out, n, "LS-09", "filament limit", "filament_id");
+  if (needVen && !freeVendorSlot(store))
+    return archErrField(out, n, "LS-09", "vendor limit", "vendor_id");
+  if ((needFil && lsStoreKeyTaken(store, fil.ss_key)) ||
+      (needVen && lsStoreKeyTaken(store, ven.ss_key)) ||
+      lsStoreKeyTaken(store, sp.ss_key))
+    return archErr(out, n, 409, "", "key used");
+  bool conflict = false;
+  filterRestoreTags(&sp, store, &conflict);
+  const uint16_t plen = (uint16_t)(LS_RESTORE_OFF_RECORDS +
+      (needVen ? LS_VENDOR_RECORD_BYTES : 0) +
+      (needFil ? LS_FILAMENT_RECORD_BYTES : 0) + LS_SPOOL_RECORD_BYTES);
+  if (!lsStorageJournalHasRoom(dev, LS_ENTRY_OVERHEAD + plen))
+    return archErr(out, n, 503, "LS-05", "buffer full");
+  const uint32_t vseq = needVen ? lsStoreNextSeq(store) : 0;
+  const uint32_t fseq = needFil ? lsStoreNextSeq(store) : 0;
+  const uint32_t seq = lsStoreNextSeq(store);
+  sp.rev_seq = seq;
+  sp.archived = 0;
+  if (needVen) ven.rev_seq = vseq;
+  if (needFil) fil.rev_seq = fseq;
+  RestoreData rd = { ven, fil, sp, vseq, fseq, needVen, needFil };
+  if (restorePayload(rd, &plan->pay, &plan->plen)) {
+    return archErr(out, n, 500, "LS-14", "encode");
+  }
+  plan->idx = idx;
+  plan->seq = seq;
+  plan->tag_count = sp.tag_count;
+  plan->tag_conflict = conflict;
+  return 0;
+}
+
 static int restoreOne(LsStorage* dev, uint32_t id, char* out, size_t n) {
   LsStore* store = dev->store;
-  LsArchiveIndex* arch = dev->archive;
   if (lsStoreFindSpoolById(store, id) >= 0) {
     snprintf(out, n, "{\"id\":%u,\"archived\":false}", (unsigned)id);
     return 200;
   }
-  const int idx = lsArchiveFindByNumber(arch, id);
-  if (idx < 0) return archErr(out, n, 404, "", "not archived");
-  LsSpoolRec sp; LsFilamentRec fil; LsVendorRec ven;
-  if (lsStorageArchiveRead(dev, (uint32_t)idx, sp, fil, ven) != LS_OK)
-    return archErr(out, n, 500, "LS-14", "archive read");
-  if (fil.id && lsStoreFindVendorById(store, fil.vendor_id) < 0 && ven.id) {
-    uint8_t vrec[LS_VENDOR_RECORD_BYTES];
-    if (lsVendorEncode(ven, vrec, sizeof(vrec)) != LS_OK ||
-        !appendEntry(dev, LS_ENTRY_NEW_VENDOR, vrec, sizeof(vrec)))
-      return archErr(out, n, 500, "LS-14", "restore vendor");
+  RestorePlan plan = {};
+  const int pre = restorePrepare(dev, id, &plan, out, n);
+  if (pre) return pre;
+  const int cc = journalCommit(dev, LS_ENTRY_RESTORE, plan.seq,
+                               { plan.pay, plan.plen }, { out, n });
+  free(plan.pay);
+  if (cc) return cc;
+  if (lsStorageArchiveRemove(dev, (uint32_t)plan.idx) != LS_OK) {
+    (void)lsArchiveReconcile(dev);
+    return archErr(out, n, 500, "LS-14", "archive remove");
   }
-  if (fil.id && lsStoreFindFilamentById(store, fil.id) < 0) {
-    uint8_t frec[LS_FILAMENT_RECORD_BYTES];
-    if (lsFilamentEncode(fil, frec, sizeof(frec)) != LS_OK ||
-        !appendEntry(dev, LS_ENTRY_NEW_FILAMENT, frec, sizeof(frec)))
-      return archErr(out, n, 500, "LS-14", "restore filament");
+  LsSpoolRec sp;
+  if (lsStoreGetSpool(store, lsStoreFindSpoolById(store, id), sp) != LS_OK)
+    sp.ss_key[0] = '\0';
+  addHistory(dev, sp.ss_key, plan.seq, LS_HIST_RESTORED);
+  snprintf(out, n,
+           "{\"id\":%u,\"archived\":false,\"tag_conflict\":%s,\"tag_count\":%u}",
+           (unsigned)id, plan.tag_conflict ? "true" : "false", (unsigned)plan.tag_count);
+  return 200;
+}
+
+static int deleteArchivedOne(LsStorage* dev, uint32_t id, char* out, size_t n) {
+  const int idx = lsArchiveFindByNumber(dev->archive, id);
+  if (idx < 0) return archErr(out, n, 404, "", "not found");
+  if (!lsStorageJournalHasRoom(dev, LS_ENTRY_OVERHEAD + 9))
+    return archErr(out, n, 503, "LS-05", "buffer full");
+  char key[LS_KEY_CHARS + 1u];
+  memcpy(key, dev->archive->entries[idx].ss_key, LS_KEY_CHARS);
+  key[LS_KEY_CHARS] = '\0';
+  const uint32_t seq = lsStoreNextSeq(dev->store);
+  uint8_t pay[9];
+  pay[0] = LS_TYPE_SPOOL;
+  memcpy(pay + 1, key, LS_KEY_CHARS);
+  const int cc = journalCommit(dev, LS_ENTRY_DELETE_KEY, seq, { pay, 9 }, { out, n });
+  if (cc) return cc;
+  if (lsStorageArchiveRemove(dev, (uint32_t)idx) != LS_OK) {
+    (void)lsArchiveReconcile(dev);
+    return archErr(out, n, 500, "LS-14", "archive remove");
   }
-  uint8_t srec[LS_SPOOL_RECORD_BYTES];
-  sp.archived = 0;
-  sp.rev_seq = dev->store->seq + 1u;
-  if (lsSpoolEncode(sp, srec, sizeof(srec)) != LS_OK)
-    return archErr(out, n, 500, "LS-14", "restore encode");
-  if (!appendEntry(dev, LS_ENTRY_NEW_SPOOL, srec, sizeof(srec)))
-    return archErr(out, n, 500, "LS-14", "restore spool");
-  (void)lsStorageArchiveRemove(dev, (uint32_t)idx);
-  snprintf(out, n, "{\"id\":%u,\"archived\":false}", (unsigned)id);
+  snprintf(out, n, "{}");
   return 200;
 }
 
@@ -165,14 +407,7 @@ int lsArchiveOp(LsStorage* dev, uint32_t id, uint8_t op, char* out, size_t n) {
   if (!dev || !dev->store || !dev->archive || !out || n < 16) return 503;
   if (op == 1) return archiveOne(dev, id, out, n);
   if (op == 2) return restoreOne(dev, id, out, n);
-  if (op == 3) {
-    const int idx = lsArchiveFindByNumber(dev->archive, id);
-    if (idx < 0) return archErr(out, n, 404, "", "not found");
-    if (lsStorageArchiveRemove(dev, (uint32_t)idx) != LS_OK)
-      return archErr(out, n, 500, "LS-14", "archive remove");
-    snprintf(out, n, "{}");
-    return 200;
-  }
+  if (op == 3) return deleteArchivedOne(dev, id, out, n);
   return archErr(out, n, 400, "", "op");
 }
 
@@ -200,13 +435,49 @@ bool lsArchiveExportJson(void* devp, LsExportSink sink, void* sink_ctx) {
   return ok;
 }
 
+static bool sameArchiveEntry(const LsArchiveIndexEntry& a, const LsArchiveIndexEntry& b) {
+  return a.spool_id == b.spool_id ||
+         strncmp(a.ss_key, b.ss_key, LS_KEY_CHARS) == 0;
+}
+
+static bool markDeletes(const LsStore* st, const LsArchiveIndexEntry& ae) {
+  for (uint16_t j = 0; j < st->marks_count; j++) {
+    const LsDeleteMark& m = st->marks[(st->marks_head + j) % LS_DELETE_MARKS];
+    if (m.type != LS_TYPE_SPOOL || m.seq <= ae.rev_seq) continue;
+    if (strncmp(m.ss_key, ae.ss_key, LS_KEY_CHARS) == 0) return true;
+  }
+  return false;
+}
+
+// Repairs what a power cut during archive add/remove/restore/delete can leave:
+// a torn index entry (CRC), duplicates, a deletion mark newer than the archive
+// entry, and the same spool in the active store and the archive (the newer
+// rev_seq wins). Returns true when something changed.
 bool lsArchiveReconcile(LsStorage* dev) {
   if (!dev || !dev->store || !dev->archive) return false;
   LsArchiveIndex* arch = dev->archive;
   LsStore* store = dev->store;
   bool changed = false;
   for (uint32_t i = 0; i < arch->count; ) {
-    const LsArchiveIndexEntry& ae = arch->entries[i];
+    if (!lsArchiveIndexEntryValid(&arch->entries[i])) {
+      if (lsStorageArchiveRemove(dev, i) == LS_OK) { changed = true; continue; }
+      i++;
+    } else i++;
+  }
+  for (uint32_t i = 0; i < arch->count; i++) {
+    for (uint32_t j = i + 1; j < arch->count; ) {
+      if (sameArchiveEntry(arch->entries[i], arch->entries[j]) &&
+          lsStorageArchiveRemove(dev, j) == LS_OK) { changed = true; continue; }
+      j++;
+    }
+  }
+  for (uint32_t i = 0; i < arch->count; ) {
+    if (markDeletes(store, arch->entries[i]) &&
+        lsStorageArchiveRemove(dev, i) == LS_OK) { changed = true; continue; }
+    i++;
+  }
+  for (uint32_t i = 0; i < arch->count; ) {
+    const LsArchiveIndexEntry ae = arch->entries[i];
     const int slot = lsStoreFindSpoolById(store, ae.spool_id);
     if (slot < 0) { i++; continue; }
     LsSpoolRec sp;
@@ -216,10 +487,12 @@ bool lsArchiveReconcile(LsStorage* dev) {
       i++;
     } else {
       (void)lsStoreUnslotSpool(store, ae.spool_id);
+      if (ae.rev_seq > store->seq) store->seq = ae.rev_seq;
       changed = true;
       i++;
     }
   }
+  if (changed) dev->force_write = 1;
   return changed;
 }
 

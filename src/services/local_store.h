@@ -313,6 +313,17 @@ enum LsEntryType : uint8_t {
   LS_ENTRY_NEW_FIELD_DEF = 5,
   LS_ENTRY_DELETE = 6,
   LS_ENTRY_ACK = 7,
+  // Archiving frees the active slot without a deletion mark (N-26, N-27).
+  LS_ENTRY_ARCHIVE = 8,
+  // Restoring writes vendor/filament (when missing) and the spool in one
+  // replayable entry, each with its own seq inside the payload.
+  LS_ENTRY_RESTORE = 9,
+  // Final deletion from the archive: a deletion mark for a spool that is not
+  // in the active store, carrying its key so the mark survives replay.
+  LS_ENTRY_DELETE_KEY = 10,
+  // Compact creation entry for API-created spools: 8 byte ss_key followed by
+  // a FIELDS payload with only the set fields (N-03: only changed fields).
+  LS_ENTRY_NEW_SPOOL_FIELDS = 11,
 };
 
 struct LsEntryView {
@@ -434,6 +445,10 @@ struct LsArchiveIndex {
 };
 
 void lsArchiveInit(LsArchiveIndex* a);
+// The reserved bytes hold a CRC32 and a marker for new entries; entries from
+// older firmware (marker 0) stay valid so a firmware update keeps the index.
+void lsArchiveIndexSeal(LsArchiveIndexEntry* e);
+bool lsArchiveIndexEntryValid(const LsArchiveIndexEntry* e);
 LsStatus lsArchiveIndexAdd(LsArchiveIndex* a, const LsSpoolRec& spool);
 bool lsArchiveIndexRemove(LsArchiveIndex* a, uint32_t spool_id);
 int lsArchiveFindByTag(const LsArchiveIndex* a, const char* uid);
@@ -486,6 +501,8 @@ enum LsSource : uint8_t {
 enum LsHistoryKind : uint8_t {
   LS_HIST_WEIGH = 1,
   LS_HIST_CHANGE = 2,
+  LS_HIST_ARCHIVED = 3,
+  LS_HIST_RESTORED = 4,
 };
 
 struct LsHistoryEvent {
@@ -501,6 +518,7 @@ struct LsHistoryEvent {
 
 size_t lsHistoryEncode(const LsHistoryEvent& e, uint8_t out[LS_HISTORY_EVENT_BYTES]);
 LsStatus lsHistoryDecode(const uint8_t* in, size_t len, LsHistoryEvent& out);
+const char* lsHistoryKindName(uint8_t kind);
 
 struct LsHistoryFile {
   uint8_t* mem;

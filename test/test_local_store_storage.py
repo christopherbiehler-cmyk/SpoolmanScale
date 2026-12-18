@@ -456,6 +456,60 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     assert(lsStoreFindSpoolRec(&st2, 2, got) == LS_OK);
     assert(got.remaining_weight == 550.0f && got.rev_seq == 3 && st2.seq == 3);
   }
+  // ---- One 4 KB piece per loop pass, paused while busy or not calm ----
+  {
+    memset(&g_sim, 0, sizeof(g_sim));
+    memset(&g_dev, 0, sizeof(g_dev));
+    g_sim.card_present = 1;
+    simArmCut(&g_sim, -1, false);
+    simBind(&g_io, &g_sim);
+    assert(lsStorageSetup(&g_io, &g_st, &g_arch, 0x123456789CULL, &g_dev) == LS_OK);
+    uint32_t tt = 1000;
+    pump(&g_dev, &tt, true);
+    char id3[LS_INV_ID_CHARS + 1];
+    strcpy(id3, g_st.inventory_id);
+    LsSpoolRec sp = makeSpool(3, "KEY00003");
+    sp.rev_seq = 1; sp.updated_at = 100;
+    uint8_t rec[LS_SPOOL_RECORD_BYTES];
+    assert(lsSpoolEncode(sp, rec, sizeof(rec)) == LS_OK);
+    size_t elen = buildEntry(ent, sizeof(ent), LS_ENTRY_NEW_SPOOL, lsStoreNextSeq(&g_st),
+                             id3, rec, sizeof(rec));
+    assert(lsStorageJournalAppend(&g_dev, ent, elen) == LS_OK);
+    assert(lsStoreApplyEntry(&g_st, ent, elen) == LS_OK);
+    uint32_t now = 50000 + LS_STAND_MAX_AGE_MS + 200;
+    lsStorageStep(&g_dev, false, now, true);  // busy beats deadline even at idle
+    assert(g_dev.wr_phase == LS_WR_IDLE);
+    now += 10;
+    lsStorageStep(&g_dev, false, now, false);  // not calm, deadline reset? age 10
+    assert(g_dev.wr_phase == LS_WR_IDLE);
+    lsStorageStep(&g_dev, true, now + 10, false);
+    assert(g_dev.wr_phase != LS_WR_IDLE && g_dev.wr_piece == 1);
+    now += 15;
+    lsStorageStep(&g_dev, true, now, false);
+    assert(g_dev.wr_piece == 2);  // one 4 KB piece, not a burst
+    const uint32_t piece_before = g_dev.wr_piece;
+    now += 5;
+    lsStorageStep(&g_dev, false, now, false);  // touch/job: pause before deadline
+    assert(g_dev.wr_piece == piece_before);
+    now += 5;
+    lsStorageStep(&g_dev, true, now, true);   // tag/load: pause even if calm
+    assert(g_dev.wr_piece == piece_before);
+    now += LS_STAND_MAX_AGE_MS + 100;
+    lsStorageStep(&g_dev, false, now, true);  // busy beats the 5 minute deadline
+    assert(g_dev.wr_piece == piece_before);
+    int passes = 0;
+    while (g_dev.wr_phase != LS_WR_IDLE && passes < 4000) {
+      const uint32_t p0 = g_dev.wr_piece, v0 = g_dev.wr_vpiece;
+      now += 5;
+      lsStorageStep(&g_dev, true, now, false);
+      if (g_dev.wr_phase != LS_WR_IDLE) {
+        assert(g_dev.wr_piece - p0 <= 1 && g_dev.wr_vpiece - v0 <= 1);
+      }
+      passes++;
+    }
+    assert(g_dev.wr_phase == LS_WR_IDLE && passes >= (int)LS_STATE_PIECES);
+    assert(g_dev.last_stand_seq == 1);
+  }
   return 0;
 }
 '''

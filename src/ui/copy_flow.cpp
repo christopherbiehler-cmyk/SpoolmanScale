@@ -13,10 +13,12 @@
 #include "app/backend_switch.h"
 #include "bambu/bambu_tag.h"
 #include "bambu/material_match.h"
+#include "hardware/local_storage_hw.h"
 #include "hardware/sd_logger.h"
 #include "lang.h"
 #include "services/backend.h"
 #include "services/backend_api.h"
+#include "services/backend_profiles.h"
 #include "services/backend_job.h"
 #include "services/breadcrumb.h"
 #include "services/list_limits.h"
@@ -198,7 +200,10 @@ void doCopySpoolCreate(int template_spool_id, int template_filament_id,
   Serial.printf("Copy spool POST failed: HTTP %d\n", code);
   // Nothing was created: the picker's hidden screens and its copy mode go.
   linkPickerClose();
-  lv_label_set_text(lbl_status, T(STR_COPY_FAIL));
+  char le[6] = "";
+  if (code == 422 && backendProfileIsLocal()) localInventoryLastErrorCode(le);
+  const StringID fail_id = strcmp(le, "LS-09") == 0 ? STR_TAGNEW_CREATE_FULL : STR_COPY_FAIL;
+  lv_label_set_text(lbl_status, T(fail_id));
   lv_obj_set_style_text_color(lbl_status, lv_color_hex(UI_COL_BAD_TEXT), 0);
 }
 

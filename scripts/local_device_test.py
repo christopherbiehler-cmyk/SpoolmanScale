@@ -185,17 +185,35 @@ def cmd_c1(args):
         expected[sid] = w
     weigh_s = time.monotonic() - t0
 
-    # Tag answer time
+    # Tag answer time, measured separately without a running stand (a) and
+    # while a stand is being written (b). The scan must not wait for the
+    # stand; the stand may pause.
     uid = "04:AA:BB:CC:DD:EE:01"
     dev.post_json("/api/v1/spool/%d/tag" % ids[0], {"uid": uid, "format": "ntag"})
-    scan_ms = []
-    for _ in range(100):
-        ta = time.monotonic()
-        st, _ = dev.request("POST", "/api/v1/tag/scan",
-                            json.dumps({"uid": "04AABBCCDDEE01"}).encode(),
-                            {"Content-Type": "text/plain"})
-        scan_ms.append((time.monotonic() - ta) * 1000.0)
-    scan_avg = statistics.mean(scan_ms)
+
+    def wait_stand_idle(timeout=120.0):
+        return wait_until(lambda: (lambda s: bool(s and s.get("inited") and not s.get("loading")
+                           and not s.get("writing") and not s.get("dirty")))(dev.status()),
+                          timeout, 0.2)
+
+    def tag_scans(count=100):
+        vals = []
+        for _ in range(count):
+            ta = time.monotonic()
+            dev.request("POST", "/api/v1/tag/scan",
+                        json.dumps({"uid": "04AABBCCDDEE01"}).encode(),
+                        {"Content-Type": "text/plain"})
+            vals.append((time.monotonic() - ta) * 1000.0)
+        return statistics.mean(vals)
+
+    wait_stand_idle()
+    scan_avg_a = tag_scans(100)
+    dev.post("/api/local/test/state")
+    writing_started = wait_until(lambda: bool((dev.status() or {}).get("writing")), 5.0, 0.02)
+    scan_avg_b = tag_scans(100)
+    writing_still = bool((dev.status() or {}).get("writing"))
+    wait_stand_idle()
+    scan_avg = scan_avg_a
 
     s_mid = dev.status() or {}
     heap_used = base_heap - s_mid.get("heap_free", base_heap)
@@ -282,6 +300,8 @@ def cmd_c1(args):
         backup_bytes = json.dumps(backup).encode("utf-8")
         st_imp, imp = dev.upload("/api/local/test/import", "file", "backup.json", backup_bytes,
                                  timeout=600.0)
+        if st_imp != 200:
+            print("import upload failed: HTTP %s %s" % (st_imp, imp), file=sys.stderr)
         wait_until(lambda: not (dev.status() or {}).get("importing", True), 120, 0.2)
         wait_ready(dev, 60)
     import_ok = False
@@ -298,14 +318,22 @@ def cmd_c1(args):
         s_imp_status = dev.status() or {}
         archive_count = s_imp_status.get("archive", 0)
         archive_ok = archive_count == 2000
+        # Like the display's archive call: weight 0 plus archived true. A full
+        # archive must answer 422 LS-18 and leave the weight untouched.
+        st_b18, sp_b18 = dev.get_json("/api/v1/spool/%d" % ids[0])
+        before18 = sp_b18.get("remaining_weight") if (st_b18 == 200 and isinstance(sp_b18, dict)) else None
         st18, b18 = dev.request("PATCH", "/api/v1/spool/%d" % ids[0],
-                                json.dumps({"archived": True}).encode(),
+                                json.dumps({"remaining_weight": 0.0, "archived": True}).encode(),
                                 {"Content-Type": "text/plain"})
         try:
             j18 = json.loads(b18.decode("utf-8"))
         except Exception:
             j18 = {}
-        ls18_ok = (st18 == 422 and j18.get("code") == "LS-18")
+        st_chk, sp_chk = dev.get_json("/api/v1/spool/%d" % ids[0])
+        after18 = sp_chk.get("remaining_weight") if isinstance(sp_chk, dict) else None
+        unchanged18 = (st_chk == 200 and after18 is not None and before18 is not None
+                       and abs(float(after18) - float(before18)) <= 0.5)
+        ls18_ok = (st18 == 422 and j18.get("code") == "LS-18" and unchanged18)
         # Free one active slot, then bring an archived spool back.
         dev.request("DELETE", "/api/v1/spool/%d" % ids[1])
         st_r, _ = dev.request("PATCH", "/api/v1/spool/100000",
@@ -321,7 +349,10 @@ def cmd_c1(args):
               "| 400 Spulen anlegen | %.1f s (%.1f ms/Spule) |" % (create_s, create_s * 1000 / 400),
               "| 1000 Wägungen | %.1f s (# %.1f ms, Median %.1f ms) |" % (
                   weigh_s, statistics.mean(weigh_ms), statistics.median(weigh_ms)),
-              "| Antwortzeit Tag (scan) | # %.1f ms |" % scan_avg,
+              "| Antwortzeit Tag (scan) (a) ohne Stand | # %.1f ms |" % scan_avg_a,
+              "| Antwortzeit Tag (scan) (b) waehrend Stand | # %.1f ms (Stand lief: %s, nach Scan: %s) |" % (
+                  scan_avg_b, "ja" if writing_started else "nein",
+                  "ja" if writing_still else "nein"),
               "| Interner RAM frei vorher/nachher | %d / %d B (belegt %d B) |" % (
                   base_heap, s_mid.get("heap_free", 0), heap_used),
               "| heap_min | %d B |" % heap_min,
@@ -337,7 +368,11 @@ def cmd_c1(args):
               "| Interner RAM, Lager an | unter 1 KB mehr | %s |" % mark(heap_used < 1024, "%d B" % heap_used),
               "| PSRAM, Lager an (400 aktiv) | unter 350 KB | %s |" % mark(
                   0 <= psram_total_used < 350 * 1024, "%d B" % psram_total_used),
-              "| Antwortzeit Spule per Tag | unter 20 ms | %s |" % mark(scan_avg < 20.0, "%.1f ms" % scan_avg),
+              "| Antwortzeit Spule per Tag (a) ohne Stand | unter 20 ms | %s |" % mark(
+                  scan_avg_a < 20.0, "%.1f ms" % scan_avg_a),
+              "| Antwortzeit Spule per Tag (b) waehrend Stand | unter 20 ms, Stand pausiert | %s |" % mark(
+                  bool(writing_started) and bool(writing_still) and scan_avg_b < 20.0,
+                  "%.1f ms" % scan_avg_b),
               "| 400 aktiv nach Neustart | 0 Abweichungen | %s |" % mark(mismatch == 0, "%d" % mismatch),
               "| Export -> leeren -> Import | gleich | %s |" % mark(import_ok),
               "| 2.000 archivierte Spulen importiert | archive == 2000 | %s |" % mark(archive_ok, str(archive_count)),
