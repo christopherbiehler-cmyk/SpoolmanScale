@@ -374,14 +374,21 @@ static void runActivate() {
   s_card_id[0] = '\0';
   if (lsStorageCardHasInventory(&s_io)) {
     readCardInventoryId(s_card_id, sizeof(s_card_id));
-    const String kept = prefsGetString(LS_NVS_INV_ID, "");
-    if (kept.length() == LS_INV_ID_CHARS && s_card_id[0] && kept == s_card_id) {
-      s_act_state = bootOwned(s_card_id);
+    // A marker (info.json / state file) without a valid stand is not an
+    // inventory to ask about (an interrupted setup leaves that behind). Fall
+    // through and create a fresh one instead of offering "0 spools".
+    if (!s_card_id[0]) {
+      logSD("LS: card marker without a valid stand, creating a new inventory");
+    } else {
+      const String kept = prefsGetString(LS_NVS_INV_ID, "");
+      if (kept.length() == LS_INV_ID_CHARS && kept == s_card_id) {
+        s_act_state = bootOwned(s_card_id);
+        return;
+      }
+      s_found_count = readCardCount();
+      s_act_state = LS_ACT_FOUND;
       return;
     }
-    s_found_count = readCardCount();
-    s_act_state = LS_ACT_FOUND;
-    return;
   }
   const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
   const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
@@ -398,9 +405,11 @@ static bool doSetup() {
   if (!initIo()) return false;
   if (esp_reset_reason() == ESP_RST_BROWNOUT) { logSD("LS W reset_reason=brownout"); }
   LsStatus st;
+  char id[LS_INV_ID_CHARS + 1u] = "";
   if (s_io.card_present && lsStorageCardHasInventory(&s_io)) {
-    char id[LS_INV_ID_CHARS + 1u];
     readCardInventoryId(id, sizeof(id));
+  }
+  if (s_io.card_present && lsStorageCardHasInventory(&s_io) && id[0]) {
     LsBootCfg cfg = { id, (uint32_t)millis() };
     st = lsStorageBoot(&s_io, s_store, s_arch, cfg, s_dev);
   } else {
@@ -446,6 +455,9 @@ void localStorageTick() {
       if (req == 2 && s_card_id[0]) {
         prefsPutString(LS_NVS_INV_ID, s_card_id);
         s_act_state = bootOwned(s_card_id);
+      } else if (req == 2) {
+        // Adopt with no usable card id: never leave the screen waiting.
+        s_act_state = LS_ACT_ERROR;
       } else {
         s_act_state = LS_ACT_IDLE;
       }
