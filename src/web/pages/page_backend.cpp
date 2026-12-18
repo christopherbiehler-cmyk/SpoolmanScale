@@ -149,7 +149,9 @@ static String body() {
 
   // ---- address ----------------------------------------------------------
   // An online service's address belongs to its card above; what is left here
-  // is how the connection is kept.
+  // is how the connection is kept. The local inventory is no server: there
+  // is no address to show and no connection to tune.
+  if (!backendProfileIsLocal()) {
   h += F("<div class='card wide'><h2>");
   h += T(STR_W_C_BACKEND_ADDR);
   h += F("</h2>");
@@ -202,9 +204,10 @@ static String body() {
   h += sm_reachable ? F("ok'>") : F("bd'>");
   h += T(sm_reachable ? STR_W_S_YES : STR_W_S_NO);
   h += F("</span></span></div></div></div>");
+  }
 
   // ---- credentials, only where there are any ----------------------------
-  if (!creds && !online) {
+  if (!creds && !online && !backendProfileIsLocal()) {
     // Spoolman needs none, and says so first. Below that the access for the
     // cases that do: Spoolman behind a proxy with a password, or a server
     // that speaks Spoolman's API and wants a key.
@@ -413,9 +416,9 @@ static String body() {
          "function setBb(){const v=$('bk').value;"
          "if(!guard(v))return;postFlash('/api/bambuddy/key',v,'bk-s')"
          ".then(function(r){if(r.ok)hostPoll(0);});}"
-         "$('ti').addEventListener('change',function(){"
+         "if($('ti'))$('ti').addEventListener('change',function(){"
          "postFlash('/api/tls',$('ti').checked?'1':'0','ti-s');});"
-         "$('tk').addEventListener('change',function(){"
+         "if($('tk'))$('tk').addEventListener('change',function(){"
          "postFlash('/api/tlskeep',$('tk').value,'tk-s');});"
          // Spoolman's access. The secret field shows underscores for a stored
          // one; sending those would replace it with them, so "0" keeps it and
@@ -690,6 +693,10 @@ static void routes(WebServer &srv) {
   // front: the request then goes out over TLS (services/backend_http.h).
   srv.on("/api/host", HTTP_POST, [&srv]() {
     if (!webRequire(srv, GATE_CONFIG, T(STR_W_NAV_BACKEND))) return;
+    if (backendProfileIsLocal()) {
+      srv.send(400, "text/plain", T(STR_W_ERROR));
+      return;
+    }
     String host = srv.arg("plain");
     host.trim();
     char clean[64];
@@ -734,7 +741,7 @@ static void routes(WebServer &srv) {
       const bool sm_auth = !r.ok && backendMode() == BACKEND_SPOOLMAN &&
                            (r.code == 401 || r.code == 403);
       String msg = String((r.ok || bb_auth || sm_auth) ? T(STR_W_HOST_OK) : T(STR_W_HOST_FAIL))
-                 + " - " + backendBaseUrl();
+                 + " - " + (backendProfileIsLocal() ? String(backendName()) : String(backendBaseUrl()));
       if (no_key)       msg += String(" (") + T(STR_BB_KEY_MISSING) + ")";
       else if (bb_auth) msg += String(" (") + T(STR_BB_KEY_REJECTED) + ", HTTP " + String(r.code) + ")";
       else if (sm_auth) msg += String(" (") + T(spoolmanAuthActive() ? STR_SM_AUTH_REJECTED
@@ -780,7 +787,7 @@ static void routes(WebServer &srv) {
     // Tested again right away, so the address line can stop saying the key is
     // missing. The page asks GET /api/host for the answer; if the worker is
     // busy there is simply no new one, and nothing to test without an address.
-    if (strlen(backendBaseUrl()) > 7) {   // longer than "http://"
+    if (!backendProfileIsLocal() && strlen(backendBaseUrl()) > 7) {   // longer than "http://"
       if (webJobState() == WJS_DONE) webJobTake();
       webJobStart(WJ_HOST_TEST, nullptr, false);
     }
@@ -815,7 +822,7 @@ static void routes(WebServer &srv) {
     }
     // What the server can do may look different with access than without.
     backendInvalidateExtraFieldCache();
-    if (strlen(backendBaseUrl()) > 7) {   // longer than "http://"
+    if (!backendProfileIsLocal() && strlen(backendBaseUrl()) > 7) {   // longer than "http://"
       if (webJobState() == WJS_DONE) webJobTake();
       webJobStart(WJ_HOST_TEST, nullptr, false);
     }
@@ -852,6 +859,10 @@ static void routes(WebServer &srv) {
 
   srv.on("/api/filaman/register", HTTP_POST, [&srv]() {
     if (!webRequire(srv, GATE_CONFIG, T(STR_W_NAV_BACKEND))) return;
+    if (!backendIsFilaMan()) {
+      srv.send(400, "text/plain", T(STR_W_ERROR));
+      return;
+    }
     String code = srv.arg("plain");
     code.trim();
     code.toUpperCase();   // codes are shown uppercase in the FilaMan admin

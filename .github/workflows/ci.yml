@@ -211,6 +211,12 @@ jobs:
         run: python3 test/test_local_import.py
       - name: Test local Spoolman emulator
         run: python3 test/test_local_spoolman.py
+      - name: Clone the inventory contract checker
+        uses: actions/checkout@v4
+        with:
+          repository: Niko11111/SpoolmanScale-Integration
+          ref: 73e8409dffc4f06b4168753e8ea2e16bbd16f50a
+          path: test/integration
       - name: Test local inventory against the contract checker
         run: python3 test/test_local_inventory_check.py
       - name: Test local store storage layer

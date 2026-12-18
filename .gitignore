@@ -16,6 +16,10 @@
 !tools/**
 !test/
 !test/**
+# The inventory contract checker is not vendored: CI clones
+# Niko11111/SpoolmanScale-Integration at the commit pinned in ci.yml into
+# test/integration/, and a local checkout can do the same.
+test/integration/
 !LICENSE
 # Python caches the tools leave behind.
 **/__pycache__/

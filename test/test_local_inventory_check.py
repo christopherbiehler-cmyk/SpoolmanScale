@@ -1,8 +1,11 @@
 """CI interface test: compile the local Spoolman emulator with a tiny host HTTP
-frame (POSIX sockets, in memory) and run the vendored inventory contract checker
-(test/integration/check_inventory.py) against it, writes included. Every MUST
-has to pass and no SHOULD warning may remain: a small catalog file from the
-browser builder serves the light form of the filament database."""
+frame (POSIX sockets, in memory) and run the inventory contract checker against
+it, writes included. The checker is cloned from
+Niko11111/SpoolmanScale-Integration at the commit pinned in .github/workflows/
+ci.yml into test/integration/ (or point INVENTORY_CHECKER at check_inventory.py).
+Every MUST has to pass and no SHOULD warning may remain: a small catalog file
+from the browser builder serves the light form of the filament database."""
+import os
 import socket
 import subprocess
 import sys
@@ -10,7 +13,13 @@ import tempfile
 from pathlib import Path
 
 root = Path(__file__).parents[1]
-checker = root / "test/integration/check_inventory.py"
+checker = Path(os.environ.get("INVENTORY_CHECKER",
+                              str(root / "test/integration/check/check_inventory.py")))
+if not checker.exists():
+    print("inventory checker missing: clone Niko11111/SpoolmanScale-Integration at "
+          "the commit pinned in ci.yml into test/integration/ or set INVENTORY_CHECKER "
+          "to its check/check_inventory.py", file=sys.stderr)
+    sys.exit(2)
 
 source = r'''
 #include "services/local_spoolman.h"

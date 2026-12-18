@@ -13,6 +13,7 @@
 #include "hardware/nfc.h"
 #include "hardware/sd_logger.h"
 #include "services/backend.h"
+#include "services/backend_profiles.h"
 #include "services/device_name.h"
 #include "services/diagnostics.h"
 #include "services/mdns_service.h"
@@ -86,7 +87,9 @@ static String statusJson() {
     j += ",\"dns\":\"" + wifiManagerDNSIP().toString() + "\"";
   }
   j += ",\"backend\":\"" + jsonEsc(backendName()) + "\"";
-  j += ",\"backendUrl\":\"" + jsonEsc(backendBaseUrl()) + "\"";
+  j += ",\"backendUrl\":\"";
+  if (!backendProfileIsLocal()) j += jsonEsc(backendBaseUrl());
+  j += "\"";
   j += ",\"backendOk\":" + String(sm_reachable ? "true" : "false");
   // Whether one is fitted at all comes first: without it a false "scale"
   // reads as a fault on a device that was built without one on purpose.
@@ -331,7 +334,7 @@ static String body() {
   h += T(STR_W_C_INVENTORY);
   h += F("</h2><div class='rows'>");
   h += row(T(STR_W_R_BACKEND), backendNameWithLink());
-  h += row(T(STR_W_R_ADDRESS), htmlEsc(backendBaseUrl()), true);
+  if (!backendProfileIsLocal()) h += row(T(STR_W_R_ADDRESS), htmlEsc(backendBaseUrl()), true);
   h += row(T(STR_W_R_REACHABLE), pill(sm_reachable, STR_W_S_YES, STR_W_S_NO));
   h += row(T(STR_W_R_SCANS), String(scan_count));
   h += F("</div></div>");

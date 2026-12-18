@@ -27,6 +27,8 @@
 #include "services/ams_source.h"
 #include "services/app_settings.h"
 #include "services/backend.h"
+#include "services/backend_profiles.h"
+#include "hardware/local_storage_hw.h"
 #include "services/backend_api.h"
 #include "services/breadcrumb.h"
 #include "services/device_name.h"
@@ -72,7 +74,14 @@ void wifiOnConnected() {
   // without credentials, and a device missing its tokens is exactly the
   // one where this line is worth having.
   const char* backend_name = backendName();
-  if (strlen(backendBaseUrl()) > 7) {   // longer than "http://"
+  if (backendProfileIsLocal()) {
+    // The local inventory is served on this scale, not by a server: there is
+    // no health URL to ask. Reachable when the storage is ready (also after a
+    // late WiFi reconnect, after the activation transition has passed).
+    sm_reachable = localStorageReady();
+    logSDf("%s: local inventory, no health check", backend_name);
+    Serial.printf("%s: local inventory, no health check\n", backend_name);
+  } else if (strlen(backendBaseUrl()) > 7) {   // longer than "http://"
     int code = backendGetHealthCode(backendBaseUrl(), 3000);
     sm_reachable = (code == 200);
     logSDf("%s health check: HTTP %d -> %s",

@@ -48,6 +48,9 @@ static bool acceptBase(const char* raw, char* out, size_t n) {
 
 const char* labelLinkBase() {
   if (s_known && s_gen == backendGeneration() && s_base[0]) return s_base;
+  // The local inventory's spool records carry their own /s/<key> link built
+  // from the scale's base address; its pseudo address is never a link base.
+  if (backendProfileIsLocal()) return "";
   return backendBaseUrl();
 }
 

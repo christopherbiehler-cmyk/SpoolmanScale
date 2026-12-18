@@ -581,3 +581,8 @@ STR_QR_FIX_UPRIGHT	14	148	WRAP:2	src/ui/print_qr_hint.cpp note, upright fits
 STR_QR_FIX_FLAT	14	148	WRAP:2	src/ui/print_qr_hint.cpp note, flat fits
 STR_QR_FIX_LARGER	14	148	WRAP:3	src/ui/print_qr_hint.cpp note, nothing fits
 STR_PRN_DONE_NO_QR	20	360	NEVER	src/ui/print_card.cpp result title
+STR_LOCAL_INFO_1	16	432	WRAP:2	src/ui/local_inventory_screen.cpp info line, wraps
+STR_LOCAL_INFO_2	16	432	WRAP:3	src/ui/local_inventory_screen.cpp info line, wraps
+STR_LOCAL_INFO_3	16	432	WRAP:3	src/ui/local_inventory_screen.cpp info line, wraps
+STR_LOCAL_BACKUP_REMIND	16	360	WRAP:4	src/ui/info_popup.cpp result card, scrolls
+STR_LOCAL_CARD_MISSING	18	432	NEVER	src/ui/local_inventory_screen.cpp message page label

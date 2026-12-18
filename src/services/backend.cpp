@@ -209,6 +209,8 @@ const char* backendBaseUrl() {
 }
 
 const char* backendHost() {
+  // The local inventory is no server; its pseudo address is internal only.
+  if (backendProfileIsLocal()) return "";
   switch (s_mode) {
     case BACKEND_FILAMAN:  return s_filaman_host;
     case BACKEND_BAMBUDDY: return s_bambuddy_host;
@@ -440,6 +442,7 @@ void backendCaption(char* out, size_t out_size) {
 bool backendSpoolPageUrl(int spool_id, char* out, size_t out_size) {
   if (!out || out_size == 0) return false;
   out[0] = '\0';
+  if (backendProfileIsLocal()) return false;
   const char* base = backendBaseUrl();
   if (spool_id <= 0 || !base || !base[0]) return false;
   switch (s_mode) {
@@ -457,6 +460,8 @@ bool backendSpoolPageUrl(int spool_id, char* out, size_t out_size) {
 bool backendWebUiUrl(char* out, size_t out_size) {
   if (!out || out_size == 0) return false;
   out[0] = '\0';
+  // The local inventory has its own page on the scale; there is no server UI.
+  if (backendProfileIsLocal()) return false;
   // An online service's base is its API, which no person wants to open: its
   // account page or no link at all.
   if (backendProfileIsOnline()) {

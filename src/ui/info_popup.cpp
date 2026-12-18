@@ -49,11 +49,17 @@ static char s_text_buf[INFO_TEXT_BUF];
 // The %s of the text, set by showInfoPopupArg() for the one popup it builds.
 static const char *s_text_arg = nullptr;
 static char s_arg_buf[INFO_ARG_TEXT_BUF];
+// A complete text from showInfoPopupText(), copied before the popup is built.
+static const char *s_text_override = nullptr;
 
 // The text by id into s_text_buf. Says so rather than drop the end in silence:
 // a truncated explanation still looks like a finished one on screen, so
 // nothing would ever point at it.
 static const char *infoText(int text_id) {
+  if (s_text_override) {
+    snprintf(s_text_buf, sizeof(s_text_buf), "%s", s_text_override);
+    return s_text_buf;
+  }
   const char *text = T(text_id);
   if (s_text_arg) {
     snprintf(s_arg_buf, sizeof(s_arg_buf), text, s_text_arg);
@@ -196,6 +202,12 @@ void showInfoPopupArg(int title_id, int text_id, const char *arg, uint8_t tone) 
   s_text_arg = arg ? arg : "";
   showInfoPopup(title_id, text_id, tone);
   s_text_arg = nullptr;
+}
+
+void showInfoPopupText(int title_id, int text_id, const char *text, uint8_t tone) {
+  s_text_override = text ? text : "";
+  showInfoPopup(title_id, text_id, tone);
+  s_text_override = nullptr;
 }
 
 void showInfoPopup(int title_id, int text_id, uint8_t tone) {

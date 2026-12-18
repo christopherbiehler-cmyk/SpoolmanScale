@@ -5022,35 +5022,35 @@ const char* const STRINGS[][3] = {
     "Without a server",
     "Sans serveur" },  // STR_BACKEND_ROW_NOSERVER
   { "Bis 400 Spulen, nur auf dieser Waage.",
-    "Up to 400 spools, on this scale only.",
-    "400 bobines max, sur cette balance." },  // STR_LOCAL_INFO_1
+    "Up to 400 spools, only on this scale.",
+    "Jusqu'à 400 bobines, uniquement sur cette balance." },  // STR_LOCAL_INFO_1
   { "Kein Verbrauch vom Drucker: Das Gewicht stimmt nach dem Wiegen.",
-    "No printer usage: the weight is right after weighing.",
-    "Pas de conso imprimante : poids juste après la pesée." },  // STR_LOCAL_INFO_2
+    "No usage from the printer: The weight is right after weighing.",
+    "Pas de consommation depuis l'imprimante : le poids est juste après la pesée." },  // STR_LOCAL_INFO_2
   { "Sicherung und Umzug auf einen Server im Browser.",
-    "Backup and move to a server in the browser.",
-    "Sauvegarde et transfert serveur dans le navigateur." },  // STR_LOCAL_INFO_3
+    "Backup and moving to a server in the browser.",
+    "Sauvegarde et passage vers un serveur dans le navigateur." },  // STR_LOCAL_INFO_3
   { "Braucht eine microSD-Karte",
     "Needs a microSD card",
-    "Nécessite une microSD" },  // STR_LOCAL_NO_CARD
+    "Carte microSD requise" },  // STR_LOCAL_NO_CARD
   { "Lager auf der Karte gefunden: %d Spulen. Übernehmen?",
-    "Inventory found on the card: %d spools. Adopt it?",
-    "Inventaire trouvé sur la carte : %d bobines. Adopter ?" },  // STR_LOCAL_FOUND
+    "Inventory found on the card: %d spools. Use it?",
+    "Inventaire trouvé sur la carte : %d bobines. L'utiliser ?" },  // STR_LOCAL_FOUND
   { "SD-Log läuft intern, solange das Lager aktiv ist.",
     "SD logging runs internally while the inventory is active.",
     "Journal SD interne tant que l'inventaire est actif." },  // STR_LOCAL_LOG_HINT
   { "Nicht möglich, solange das Lager aktiv ist",
     "Not possible while the inventory is active",
     "Impossible tant que l'inventaire est actif" },  // STR_LOCAL_LOG_LOCKED
-  { "Sicherung im Browser: seit 30 Tagen keine Sicherung.",
-    "Backup in browser: none for 30 days.",
-    "Sauvegarde navigateur : aucune depuis 30 jours." },  // STR_LOCAL_BACKUP_REMIND
+  { "Seit %d Tagen keine Sicherung. Im Browser sichern: %s",
+    "No backup for %d days. Back up in the browser: %s",
+    "Aucune sauvegarde depuis %d jours. Sauvegarder dans le navigateur : %s" },  // STR_LOCAL_BACKUP_REMIND
   { "Karte nicht lesbar",
     "Card not readable",
     "Carte illisible" },  // STR_LOCAL_CARD_BAD
   { "Karte fehlt",
     "Card missing",
-    "Pas de carte" },  // STR_LOCAL_CARD_MISSING
+    "Carte absente" },  // STR_LOCAL_CARD_MISSING
   { "Filamentkatalog",
     "Filament catalog",
     "Catalogue" },  // STR_LOCAL_CAT_TITLE

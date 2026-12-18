@@ -70,8 +70,8 @@ static String readText(SlotIndex i, bool parked) {
   // to while nothing is stored; the active set shows the same.
   // With an online service active the RAM copy holds that service's address,
   // which must never land in the local server's key.
-  const char* fallback = (!parked && i == SLOT_SPOOLMAN && !backendProfileIsOnline())
-                             ? cfg_spoolman_ip : "";
+  const char* fallback = (!parked && i == SLOT_SPOOLMAN && !backendProfileIsOnline() &&
+                          !backendProfileIsLocal()) ? cfg_spoolman_ip : "";
   return prefsGetString(keyOf(i, parked), fallback);
 }
 

@@ -8,6 +8,7 @@
 #include "ams_assign.h"
 #include "app_config.h"
 #include "backend.h"
+#include "backend_profiles.h"
 #include "cal_factor_rules.h"
 #include "auto_weight_state.h"
 #include "drying_config.h"
@@ -183,7 +184,10 @@ void loadPrefs() {
     g_dry_mat_sealed[i] = prefsGetBool(key, false);
   }
 
-  Serial.printf("Prefs: SSID=%s Spoolman=%s\n", cfg_wifi_ssid, cfg_spoolman_base);
+  const char* shown = (!backendProfileIsLocal() &&
+                       strncmp(cfg_spoolman_base, "local://", 8) != 0)
+                          ? cfg_spoolman_base : "-";
+  Serial.printf("Prefs: SSID=%s Spoolman=%s\n", cfg_wifi_ssid, shown);
   Serial.printf("Scale: cal_factor=%.4f  zero_offset=%d  bag_weight=%.1fg\n",
     cal_factor, zero_offset, bag_weight_g);
   Serial.printf("Display: bright=%d dim=%dmin off=%dmin sleep=%dmin\n",

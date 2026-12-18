@@ -559,7 +559,8 @@ void fetchAndFillLocationList() {
   // The address the request actually goes to, not the Spoolman one: with
   // FilaMan or BamBuddy selected this line named a host that was never asked,
   // and the path differs between the backends as well.
-  logSDf("LOC: GET locations from %s", backendBaseUrl());
+  if (backendProfileIsLocal()) logSD("LOC: GET locations from local inventory");
+  else logSDf("LOC: GET locations from %s", backendBaseUrl());
   JsonDocument doc;
   DeserializationError err = DeserializationError::Ok;
   int code = serverReachNote(backendGetLocationsJson(cfg_spoolman_base, doc, 8000, &err), true);

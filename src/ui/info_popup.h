@@ -29,6 +29,11 @@ void showInfoPopup(int title_id, int text_id, uint8_t tone = INFO_PLAIN);
 // was written in, say. The text is built before this returns.
 void showInfoPopupArg(int title_id, int text_id, const char *arg, uint8_t tone);
 
+// The same with an already formatted text (title_id and text_id still name
+// the row for validation and the title). The text is copied before this
+// returns, so a stack buffer at the call site is fine.
+void showInfoPopupText(int title_id, int text_id, const char *text, uint8_t tone);
+
 // True while one is on screen. It carries a button, so it is waiting for the
 // user exactly like the questions are - see uiModalWaiting(). A success that
 // counts down still counts: it is read during those seconds.

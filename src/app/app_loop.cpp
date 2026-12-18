@@ -1072,6 +1072,10 @@ void appLoop() {
           }
         }
         s_local_wait = false;
+        if (backendProfileIsLocal() && !sm_reachable) {
+          sm_reachable = true;
+          updateHeaderStatus();
+        }
       } else if (s_local_wait && st == LS_ACT_NO_CARD) {
         s_local_wait = false;
         showLocalMessageScreen(s_local_boot_flow ? STR_LOCAL_CARD_MISSING : STR_LOCAL_NO_CARD);
@@ -1107,7 +1111,13 @@ void appLoop() {
       if (localBackupRemindDue(now, created, backup, remind)) {
         prefsPutUInt("ls_remind", now);
         logSD("Local inventory: backup reminder shown");
-        showInfoPopup(STR_BACKEND_LOCAL, STR_LOCAL_BACKUP_REMIND, INFO_WARN);
+        const uint32_t since = backup ? backup : created;
+        const int days = now > since ? (int)((now - since) / 86400u) : 0;
+        char base[96];
+        (void)localInventoryBaseUrl(base, sizeof(base));
+        char msg[320];
+        snprintf(msg, sizeof(msg), T(STR_LOCAL_BACKUP_REMIND), days, base[0] ? base : "-");
+        showInfoPopupText(STR_BACKEND_LOCAL, STR_LOCAL_BACKUP_REMIND, msg, INFO_WARN);
       }
     }
   }
@@ -1971,7 +1981,14 @@ void appLoop() {
 
   // Fix 10: Spoolman health check every 30s
   perfSection("netsvc");
-  if (wifi_ok) {
+  if (wifi_ok && backendProfileIsLocal()) {
+    const bool ready = localStorageReady();
+    if (ready != sm_reachable) {
+      sm_reachable = ready;
+      updateHeaderStatus();
+    }
+  }
+  if (wifi_ok && !backendProfileIsLocal()) {
     static unsigned long last_sm_check_ms = 0;
     if (millis() - last_sm_check_ms >= 30000 && !isSpoolFlowIdInputOpen()) {
       last_sm_check_ms = millis();

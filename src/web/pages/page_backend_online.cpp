@@ -227,6 +227,7 @@ String backendOnlineScript() {
 }
 
 static void startHostTest() {
+  if (backendProfileIsLocal()) return;
   if (strlen(backendBaseUrl()) <= 7) return;   // longer than "http://"
   if (webJobState() == WJS_DONE) webJobTake();
   webJobStart(WJ_HOST_TEST, nullptr, false);
