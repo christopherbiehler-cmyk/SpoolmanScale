@@ -185,6 +185,17 @@ static inline bool simFileWrite(void* ctx, const char* path, uint32_t off, const
   return r == 3;
 }
 
+static inline bool simFileRemove(void* ctx, const char* path) {
+  SimCard* c = (SimCard*)ctx;
+  if (!c->card_present) return false;
+  const int id = simFileId(path);
+  if (id < 0 || !c->files_present[id]) return false;
+  const int r = simBeginOp(c);
+  if (r == 0 || r == 1) return false;
+  c->files_present[id] = 0;
+  return r == 3;
+}
+
 static inline void simBind(LsIo* io, SimCard* c) {
   memset(io, 0, sizeof(*io));
   io->ctx = c;
@@ -197,6 +208,7 @@ static inline void simBind(LsIo* io, SimCard* c) {
   io->file_size = simFileSize;
   io->file_read = simFileRead;
   io->file_write = simFileWrite;
+  io->file_remove = simFileRemove;
   io->card_present = c->card_present;
 }
 

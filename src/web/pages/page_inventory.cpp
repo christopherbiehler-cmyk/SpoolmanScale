@@ -30,6 +30,19 @@
 #define INV_PAGE_BUF 4096u
 #define INV_IMPORT_MAX (4u * 1024u * 1024u)
 
+static File s_imp_file;
+static bool s_imp_file_ok = false;
+static size_t s_imp_len = 0;
+static bool s_imp_refused = false;
+static bool s_imp_failed = false;
+static char s_imp_err[64] = "";
+static bool s_imp_ok = false;
+
+static void closeInventoryImport(bool remove_it) {
+  if (s_imp_file_ok) { s_imp_file.close(); s_imp_file_ok = false; }
+  if (remove_it) SD.remove(LS_IMPORT_TMP_PATH);
+}
+
 static const char* label() { return T(STR_W_NAV_INVENTORY); }
 static bool applies() { return backendProfileIsLocal(); }
 
@@ -683,12 +696,6 @@ static void routes(WebServer& srv) {
     srv.send(200, "text/html", html);
   });
 
-  static char* s_imp_buf = nullptr;
-  static size_t s_imp_len = 0;
-  static bool s_imp_refused = false;
-  static bool s_imp_failed = false;
-  static char s_imp_err[64] = "";
-  static bool s_imp_ok = false;
   srv.on("/api/inventory/import", HTTP_POST, [&srv]() {
     if (!backendProfileIsLocal()) { srv.send(404, "text/plain", T(STR_W_ERROR)); return; }
     if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_INVENTORY))) return;
@@ -700,7 +707,6 @@ static void routes(WebServer& srv) {
     } else {
       srv.send(200, "application/json", "{\"ok\":true}");
     }
-    if (s_imp_buf) { heap_caps_free(s_imp_buf); s_imp_buf = nullptr; }
     s_imp_ok = false;
     s_imp_refused = false;
     s_imp_failed = false;
@@ -708,32 +714,52 @@ static void routes(WebServer& srv) {
   }, [&srv]() {
     HTTPUpload& up = srv.upload();
     if (up.status == UPLOAD_FILE_START) {
+      closeInventoryImport(true);
       s_imp_ok = false; s_imp_failed = false; s_imp_err[0] = '\0';
+      s_imp_len = 0;
       s_imp_refused = !webAllowed(srv, GATE_MAINT);
-      if (!s_imp_refused) {
-        if (s_imp_buf) { heap_caps_free(s_imp_buf); s_imp_buf = nullptr; }
-        s_imp_buf = (char*)heap_caps_malloc(INV_IMPORT_MAX, MALLOC_CAP_SPIRAM);
-        s_imp_len = 0;
-        if (!s_imp_buf) { s_imp_refused = true; snprintf(s_imp_err, sizeof(s_imp_err), "no memory"); }
+      if (s_imp_refused) return;
+      s_imp_file = SD.open(LS_IMPORT_TMP_PATH, FILE_WRITE);
+      s_imp_file_ok = (bool)s_imp_file;
+      if (!s_imp_file_ok) {
+        s_imp_failed = true;
+        snprintf(s_imp_err, sizeof(s_imp_err), "open");
       }
       return;
     }
-    if (s_imp_refused || s_imp_failed || !s_imp_buf) {
-      if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED) s_imp_failed = true;
+    if (s_imp_refused) return;
+    if (s_imp_failed || !s_imp_file_ok) {
+      if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED)
+        closeInventoryImport(true);
       return;
     }
     if (up.status == UPLOAD_FILE_WRITE) {
-      if (s_imp_len + up.currentSize >= INV_IMPORT_MAX) {
-        s_imp_failed = true; snprintf(s_imp_err, sizeof(s_imp_err), "file too large");
+      if (s_imp_len + up.currentSize > INV_IMPORT_MAX) {
+        s_imp_failed = true;
+        snprintf(s_imp_err, sizeof(s_imp_err), "file too large");
+        closeInventoryImport(true);
         return;
       }
-      memcpy(s_imp_buf + s_imp_len, up.buf, up.currentSize);
+      if (s_imp_file.write(up.buf, up.currentSize) != up.currentSize) {
+        s_imp_failed = true;
+        snprintf(s_imp_err, sizeof(s_imp_err), "write");
+        closeInventoryImport(true);
+        return;
+      }
       s_imp_len += up.currentSize;
     } else if (up.status == UPLOAD_FILE_END) {
-      const LsStatus st = localInventoryImportJson(s_imp_buf, s_imp_len, s_imp_err, sizeof(s_imp_err));
-      s_imp_ok = (st == LS_OK);
+      if (s_imp_file_ok) { s_imp_file.close(); s_imp_file_ok = false; }
+      if (!s_imp_failed) {
+        const LsStatus st = localInventoryImportFile(LS_IMPORT_TMP_PATH, s_imp_err,
+                                                     sizeof(s_imp_err));
+        s_imp_ok = (st == LS_OK);
+        if (!s_imp_ok && !s_imp_err[0]) snprintf(s_imp_err, sizeof(s_imp_err), "import");
+      }
+      SD.remove(LS_IMPORT_TMP_PATH);
     } else if (up.status == UPLOAD_FILE_ABORTED) {
-      s_imp_failed = true; snprintf(s_imp_err, sizeof(s_imp_err), "aborted");
+      s_imp_failed = true;
+      snprintf(s_imp_err, sizeof(s_imp_err), "aborted");
+      closeInventoryImport(true);
     }
   });
 

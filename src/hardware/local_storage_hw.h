@@ -128,6 +128,8 @@ bool localStorageTestFailWrite(uint8_t mode);
 void localInventoryPrepareOta();
 // Validates an export JSON and starts writing it as a new stand (P2 import).
 LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size);
+// Import a backup from a JSON file on the card (uploaded to /spoolmanscale/).
+LsStatus localInventoryImportFile(const char* path, char* err, size_t err_size);
 
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.

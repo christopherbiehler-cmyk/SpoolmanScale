@@ -32,6 +32,17 @@ static void pump() {
   }
 }
 
+struct MemIn { const char* p; size_t n; size_t pos; };
+static size_t memRead(void* ctx, char* buf, size_t cap) {
+  MemIn* m = (MemIn*)ctx;
+  size_t left = m->n - m->pos;
+  if (left > cap) left = cap;
+  memcpy(buf, m->p + m->pos, left);
+  m->pos += left;
+  return left;
+}
+static bool memRewind(void* ctx) { ((MemIn*)ctx)->pos = 0; return true; }
+
 static const char* JSON_OK = R"JSON({
  "format_version": 1, "inventory_id": "7K3M9QPX", "exported_at": 1734000000,
  "vendors": [{"id": 7, "name": "Bambu Lab", "empty_spool_weight": 196,
@@ -102,6 +113,40 @@ int main() {
   assert(g_dev.wr_phase == LS_WR_IDLE);
   assert(ns->seq >= 1 && ns->marks_complete_from == ns->seq);
 
+  // Streaming import yields the same store and archive from a seekable source.
+  {
+    MemIn mi = { JSON_OK, strlen(JSON_OK), 0 };
+    LsImportStream stream = { &mi, memRead, memRewind };
+    LsStore* ns2 = nullptr;
+    assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) == LS_OK);
+    assert(ns2 != nullptr);
+    assert(lsStoreFindSpoolById(ns2, 12) >= 0);
+    assert(lsStoreFindVendorById(ns2, 7) >= 0);
+    assert(lsStoreFindFilamentById(ns2, 3) >= 0);
+    assert(g_arch.count == 2);
+    LsSpoolRec asp; LsFilamentRec afil; LsVendorRec aven;
+    assert(lsStorageArchiveRead(&g_dev, 1, asp, afil, aven) == LS_OK);
+    assert(asp.id == 101 && strcmp(asp.ss_key, "AR000002") == 0);
+    free(ns2);
+    // Missing required lists, truncation and trailing garbage are refused.
+    const char* no_lists = "{\"format_version\":1,\"inventory_id\":\"7K3M9QPX\"}";
+    mi = MemIn{ no_lists, strlen(no_lists), 0 };
+    ns2 = nullptr;
+    assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) != LS_OK);
+    assert(strcmp(err, "lists") == 0 && ns2 == nullptr);
+    const char* cut = strstr(JSON_OK, "\"archive\"");
+    assert(cut != nullptr);
+    mi = MemIn{ JSON_OK, (size_t)(cut - JSON_OK), 0 };
+    ns2 = nullptr;
+    assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) != LS_OK);
+    assert(ns2 == nullptr);
+    const char* garbage = "{\"format_version\":1,\"inventory_id\":\"7K3M9QPX\",\"vendors\":[],\"filaments\":[],\"spools\":[]} x";
+    mi = MemIn{ garbage, strlen(garbage), 0 };
+    ns2 = nullptr;
+    assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) != LS_OK);
+    assert(ns2 == nullptr);
+  }
+
   // Invalid files answer LS-13 style messages with field and entry.
   const char* bad_ver = R"({"format_version":2,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[]})";
   in.json = bad_ver; in.len = strlen(bad_ver);
@@ -138,6 +183,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I", str(stub), "-I", str(arj),
                     str(cpp),
                     str(root / "src/services/local_import.cpp"),
+                    str(root / "src/services/local_import_stream.cpp"),
                     str(root / "src/services/local_storage.cpp"),
                     str(root / "src/services/local_store_format.cpp"),
                     str(root / "src/services/local_store_entries.cpp"),

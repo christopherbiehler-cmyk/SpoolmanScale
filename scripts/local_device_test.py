@@ -125,6 +125,13 @@ def cmd_c1(args):
         print("device not reachable or test build missing", file=sys.stderr)
         return 2
 
+    # N-03: a stand is written in a calm moment, which includes 10 s without
+    # display activity. Right after a boot that quiet time has not passed yet;
+    # wait for it so the first burst of changes can rotate the journal.
+    up_ms = int(s.get("uptime_ms", 0))
+    if up_ms < 16000:
+        time.sleep((16000 - up_ms) / 1000.0)
+
     # Fresh inventory
     dev.post("/api/local/test/new")
     time.sleep(1.5)
@@ -249,6 +256,14 @@ def cmd_c1(args):
     dev.post("/api/local/test/new")
     time.sleep(1.5)
     wait_ready(dev, 60)
+
+    def idle_ready():
+        s2 = dev.status()
+        return bool(s2 and s2.get("inited") and not s2.get("loading") and
+                    not s2.get("writing") and not s2.get("dirty") and
+                    not s2.get("importing"))
+
+    wait_until(idle_ready, 90, 0.2)
     st_imp, imp = (0, None)
     backup_bytes = exp
     if export_ok:

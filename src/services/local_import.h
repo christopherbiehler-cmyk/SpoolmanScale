@@ -18,3 +18,13 @@ struct LsImportIn {
   size_t err_size;
 };
 LsStatus localImportFromJson(const LsImportIn& in, LsStore** out_store);
+
+// Streaming import for backups too large for one PSRAM document on the 2 MB
+// board. Reads the JSON twice from a seekable source (the SD temp file).
+struct LsImportStream {
+  void* ctx;
+  size_t (*read)(void* ctx, char* buf, size_t cap);
+  bool (*rewind)(void* ctx);
+};
+LsStatus localImportFromStream(const LsImportStream& in, LsStorage* dev, char* err,
+                               size_t err_size, LsStore** out_store);

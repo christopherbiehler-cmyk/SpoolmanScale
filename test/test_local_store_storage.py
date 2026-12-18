@@ -406,6 +406,56 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     assert(lsStorageSetup(&io2, &st3, &ar3, 12345ULL, &dev3) == LS_ERR_CARD_BAD);
     free(c);
   }
+  // ---- A change during a stand write keeps the write valid (C-11) ----
+  {
+    memset(&g_sim, 0, sizeof(g_sim));
+    memset(&g_dev, 0, sizeof(g_dev));
+    g_sim.card_present = 1;
+    simArmCut(&g_sim, -1, false);
+    simBind(&g_io, &g_sim);
+    assert(lsStorageSetup(&g_io, &g_st, &g_arch, 0x123456789BULL, &g_dev) == LS_OK);
+    pump(&g_dev, &t, true);
+    char id2[LS_INV_ID_CHARS + 1];
+    strcpy(id2, g_st.inventory_id);
+    LsSpoolRec sp = makeSpool(2, "KEY00002");
+    sp.rev_seq = 1; sp.updated_at = 100;
+    uint8_t rec[LS_SPOOL_RECORD_BYTES];
+    assert(lsSpoolEncode(sp, rec, sizeof(rec)) == LS_OK);
+    size_t elen = buildEntry(ent, sizeof(ent), LS_ENTRY_NEW_SPOOL, lsStoreNextSeq(&g_st),
+                             id2, rec, sizeof(rec));
+    assert(lsStorageJournalAppend(&g_dev, ent, elen) == LS_OK);
+    assert(lsStoreApplyEntry(&g_st, ent, elen) == LS_OK);
+    LsSpoolRec w0, w1;
+    assert(lsStoreFindSpoolRec(&g_st, 2, w0) == LS_OK);
+    w1 = w0; w1.remaining_weight = 650.0f; w1.updated_at = 200;
+    assert(lsPatchEncodeSpool(w0, w1, pay, sizeof(pay), &plen));
+    elen = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, lsStoreNextSeq(&g_st),
+                      id2, pay, (uint16_t)plen);
+    assert(lsStorageJournalAppend(&g_dev, ent, elen) == LS_OK);
+    assert(lsStoreApplyEntry(&g_st, ent, elen) == LS_OK);
+    uint32_t tt = 80000;
+    lsStorageStep(&g_dev, true, tt);
+    assert(g_dev.wr_phase != LS_WR_IDLE);
+    // The next change arrives while pieces are still being written.
+    w0 = w1; w1.remaining_weight = 550.0f; w1.updated_at = 300;
+    assert(lsPatchEncodeSpool(w0, w1, pay, sizeof(pay), &plen));
+    elen = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, lsStoreNextSeq(&g_st),
+                      id2, pay, (uint16_t)plen);
+    assert(lsStorageJournalAppend(&g_dev, ent, elen) == LS_OK);
+    assert(lsStoreApplyEntry(&g_st, ent, elen) == LS_OK);
+    for (int i = 0; i < 2000 && g_dev.wr_phase != LS_WR_IDLE; i++) {
+      tt += 5;
+      lsStorageStep(&g_dev, true, tt);
+    }
+    assert(g_dev.wr_phase == LS_WR_IDLE);
+    assert(g_dev.last_stand_seq == 2);   // the stand carries the numbers from its start
+    assert(g_dev.store->seq == 3);       // the later change stays in the journal
+    static LsStore st2; static LsArchiveIndex ar2; static LsStorage dev2;
+    assert(boot(&dev2, &st2, &ar2, id2, &t) == LS_OK);
+    LsSpoolRec got;
+    assert(lsStoreFindSpoolRec(&st2, 2, got) == LS_OK);
+    assert(got.remaining_weight == 550.0f && got.rev_seq == 3 && st2.seq == 3);
+  }
   return 0;
 }
 '''

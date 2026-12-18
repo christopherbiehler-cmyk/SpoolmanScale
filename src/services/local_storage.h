@@ -45,6 +45,7 @@
 #define LS_QUIET_MS                     10000u
 #define LS_STAND_MAX_AGE_MS             300000u
 #define LS_STATE_WRITE_RETRIES          3u
+#define LS_STATE_STEPS_PER_PASS         16u
 
 #define LS_PATH_ROOT                    "/spoolmanscale"
 #define LS_PATH_INV                     "/spoolmanscale/inventory"
@@ -58,6 +59,7 @@
 #define LS_PATH_README                  "/spoolmanscale/README.txt"
 #define LS_PATH_CATALOG_A               "/spoolmanscale/catalog/spoolmandb_a.bin"
 #define LS_PATH_CATALOG_B               "/spoolmanscale/catalog/spoolmandb_b.bin"
+#define LS_IMPORT_TMP_PATH              "/spoolmanscale/import.tmp"
 
 #define LS_ARCHIVE_INDEX_MAGIC          0x31495841u  // "AXI1"
 #define LS_HISTORY_FILES_MAX            999u
@@ -73,6 +75,7 @@ struct LsIo {
   bool (*file_size)(void* ctx, const char* path, uint32_t* out);
   bool (*file_read)(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len);
   bool (*file_write)(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len);
+  bool (*file_remove)(void* ctx, const char* path);
   bool card_present;
 };
 
@@ -143,6 +146,10 @@ struct LsStorage {
   uint32_t wr_vpiece;
   uint32_t wr_seq;
   uint32_t wr_base;
+  uint32_t wr_complete;
+  uint32_t wr_spool_max;
+  uint16_t wr_marks_head;
+  uint16_t wr_marks_count;
   uint32_t wr_crc_acc;
   uint32_t wr_vcrc_acc;
   LsStore* import_store;

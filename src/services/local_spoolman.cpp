@@ -224,11 +224,11 @@ static void setErr(const char* code) {
 
 static int err(Jw* w, int status, const char* code, const char* msg) {
   setErr(code);
-  jwRaw(w, "{\"message\":\"");
+  jwRaw(w, "{\"message\":");
   jwStr(w, msg ? msg : "");
-  jwRaw(w, "\",\"code\":\"");
-  jwRaw(w, code ? code : "");
-  jwRaw(w, "\"}");
+  jwRaw(w, ",\"code\":");
+  jwStr(w, code ? code : "");
+  jwRaw(w, "}");
   return status;
 }
 

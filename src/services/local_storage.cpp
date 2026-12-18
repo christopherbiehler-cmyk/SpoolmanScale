@@ -496,6 +496,10 @@ static bool beginStateWrite(LsStorage* dev, bool import_mode) {
   dev->wr_import = import_mode ? 1 : 0;
   dev->wr_seq = src->seq;
   dev->wr_base = import_mode ? src->seq : dev->j.last_seq;
+  dev->wr_complete = src->marks_complete_from;
+  dev->wr_spool_max = src->spool_number_max;
+  dev->wr_marks_head = src->marks_head;
+  dev->wr_marks_count = src->marks_count;
   src->buffer_base_seq = dev->wr_base;
   dev->wr_piece = 1;
   dev->wr_crc_acc = lsCrc32Begin();
@@ -522,6 +526,8 @@ static void writeSucceed(LsStorage* dev) {
   if (dev->wr_import && dev->import_store) {
     dev->store = dev->import_store;
     dev->import_store = nullptr;
+    memcpy(dev->card_id, dev->store->inventory_id, LS_INV_ID_CHARS);
+    dev->card_id[LS_INV_ID_CHARS] = '\0';
   }
   dev->wr_import = 0;
   dev->wr_phase = LS_WR_IDLE;
@@ -551,6 +557,17 @@ static void writeStep(LsStorage* dev) {
   }
   if (dev->wr_phase == LS_WR_HEAD) {
     if (!lsStateFillSlice(src, 0, buf, LS_STATE_PIECE_BYTES)) { writeFail(dev); return; }
+    // Changes may have arrived while the stand was being written (C-11). The
+    // whole mutable head keeps the numbers from before the start: entries
+    // newer than these are still in the journal and are applied again on boot.
+    // The live store would otherwise make the verify below fail on its own
+    // head, and the marks header could disagree with the marks piece.
+    lsPutU32(buf + LS_ST_OFF_SEQ, dev->wr_seq);
+    lsPutU32(buf + LS_ST_OFF_BASE, dev->wr_base);
+    lsPutU32(buf + LS_ST_OFF_COMPLETE, dev->wr_complete);
+    lsPutU16(buf + LS_ST_OFF_HEAD, dev->wr_marks_head);
+    lsPutU16(buf + LS_ST_OFF_COUNT, dev->wr_marks_count);
+    lsPutU32(buf + LS_ST_OFF_SPOOLMAX, dev->wr_spool_max);
     uint32_t c = lsCrc32Add(dev->wr_crc_acc, buf + LS_ST_OFF_CRC + 4u,
                             LS_STATE_PIECE_BYTES - LS_ST_OFF_CRC - 4u);
     c = lsCrc32Add(c, buf, LS_ST_OFF_CRC);
@@ -610,7 +627,20 @@ void lsStorageStep(LsStorage* dev, bool calm, uint32_t now_ms) {
   dev->now_ms = now_ms;
   if (dev->loading) { loadStep(dev); return; }
   if (dev->boot_status != LS_OK) return;
-  if (dev->wr_phase != LS_WR_IDLE) { writeStep(dev); return; }
+  if (dev->wr_phase != LS_WR_IDLE) {
+    // Keep the next journal sector ready while a stand is being written:
+    // changes continue to arrive during the write, and without a prepared
+    // sector the journal would answer full before the write releases it.
+    // An active stand write may outlast a calm moment (a touch on the
+    // display); keep the next journal sector ready so appends never hit a
+    // full ring while the card is being written. Still one erase per pass.
+    if (!dev->j.next_ready &&
+        (!dev->j.started || dev->j.write_off > LS_FLASH_SECTOR_HEADER_BYTES))
+      (void)lsStorageJournalPrepare(dev);
+    for (uint8_t i = 0; i < LS_STATE_STEPS_PER_PASS && dev->wr_phase != LS_WR_IDLE; i++)
+      writeStep(dev);
+    return;
+  }
   if (dev->card_failed) return;
   if (calm && !dev->j.next_ready) (void)lsStorageJournalPrepare(dev);
   const bool dirty = dev->force_write || (dev->store && dev->store->seq > dev->last_stand_seq);
@@ -693,6 +723,34 @@ LsStatus lsStorageSetup(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
   dev->j.released_seq = 0;
   dev->j.last_seq = 0;
   dev->j.next_ready = 0;
+  // A new inventory must not inherit the stands, archive index, comments or
+  // history of the previous one: an old stand with a higher seq would win the
+  // boot check and answer LS-07 (foreign inventory).
+  uint8_t zero[LS_ST_DATA] = {0};
+  char spth[64];
+  lsPathState(0, spth, sizeof(spth));
+  if (!io->file_write(io->ctx, spth, 0, zero, sizeof(zero))) return LS_ERR_CARD_BAD;
+  lsPathState(1, spth, sizeof(spth));
+  if (!io->file_write(io->ctx, spth, 0, zero, sizeof(zero))) return LS_ERR_CARD_BAD;
+  if (lsStorageArchiveReset(dev) != LS_OK) return LS_ERR_CARD_BAD;
+  memset(dev->load_buf, 0, LS_MAX_COMMENT_BYTES);
+  for (uint32_t slot = 0; slot < LS_MAX_ACTIVE_SPOOLS; slot++) {
+    if (!io->file_write(io->ctx, LS_PATH_COMMENTS, slot * LS_MAX_COMMENT_BYTES,
+                        dev->load_buf, LS_MAX_COMMENT_BYTES))
+      return LS_ERR_CARD_BAD;
+  }
+  // File 1 stays and is cleared in full; rolled-over files 2..999 of the
+  // previous inventory are removed so loadHistoryFindLatest() starts at 1.
+  for (uint32_t off = 0; off < LS_HISTORY_FILE_BYTES; off += LS_STATE_PIECE_BYTES) {
+    if (!io->file_write(io->ctx, LS_PATH_HISTORY_1, off, dev->load_buf, LS_STATE_PIECE_BYTES))
+      return LS_ERR_CARD_BAD;
+  }
+  for (uint32_t f = 2; f <= LS_HISTORY_FILES_MAX; f++) {
+    char hp[64];
+    lsPathHistoryFile(f, hp, sizeof(hp));
+    if (!io->file_exists(io->ctx, hp)) break;
+    if (!io->file_remove || !io->file_remove(io->ctx, hp)) return LS_ERR_CARD_BAD;
+  }
   // README.txt and info.json are written before the first stand is verified;
   // a power cut during setup leaves a marker without a valid stand (boot then
   // answers LS-06). Setup is one explicit, repeatable step (P3), so this only

@@ -3,6 +3,7 @@
 #if defined(LOCAL_TEST_ROUTES)
 
 #include <Arduino.h>
+#include <SD.h>
 #include <WebServer.h>
 #include <esp_heap_caps.h>
 #include <stdio.h>
@@ -54,11 +55,18 @@ static bool testExportSink(void* ctx, const char* data, size_t len) {
   return true;
 }
 
-static char* s_imp_buf = nullptr;
+static File s_imp_file;
+static bool s_imp_file_ok = false;
 static size_t s_imp_len = 0;
 static bool s_imp_ok = false;
 static bool s_imp_bad = false;
 static char s_imp_err[96] = "";
+#define LS_TEST_IMPORT_MAX (8u * 1024u * 1024u)
+
+static void closeImportFile(bool remove_it) {
+  if (s_imp_file_ok) { s_imp_file.close(); s_imp_file_ok = false; }
+  if (remove_it) SD.remove(LS_IMPORT_TMP_PATH);
+}
 
 void localTestRoutes(WebServer& srv) {
   srv.on("/api/local/test/status", HTTP_GET, [&srv]() {
@@ -153,24 +161,50 @@ void localTestRoutes(WebServer& srv) {
       srv.send(422, "application/json", out);
     }
     s_imp_ok = false; s_imp_bad = false; s_imp_err[0] = '\0';
-    if (s_imp_buf) { heap_caps_free(s_imp_buf); s_imp_buf = nullptr; }
   }, [&srv]() {
     if (!webAllowed(srv, GATE_MAINT)) return;
     HTTPUpload& up = srv.upload();
     if (up.status == UPLOAD_FILE_START) {
+      closeImportFile(true);
       s_imp_ok = false; s_imp_bad = false; s_imp_err[0] = '\0';
-      s_imp_buf = (char*)heap_caps_malloc(4u * 1024u * 1024u, MALLOC_CAP_SPIRAM);
       s_imp_len = 0;
-      if (!s_imp_buf) s_imp_bad = true;
+      s_imp_file = SD.open(LS_IMPORT_TMP_PATH, FILE_WRITE);
+      s_imp_file_ok = (bool)s_imp_file;
+      if (!s_imp_file_ok) {
+        s_imp_bad = true;
+        snprintf(s_imp_err, sizeof(s_imp_err), "open");
+      }
       return;
     }
-    if (s_imp_bad || !s_imp_buf) return;
+    if (s_imp_bad || !s_imp_file_ok) {
+      if (up.status == UPLOAD_FILE_END || up.status == UPLOAD_FILE_ABORTED)
+        closeImportFile(true);
+      return;
+    }
     if (up.status == UPLOAD_FILE_WRITE) {
-      if (s_imp_len + up.currentSize >= 4u * 1024u * 1024u) { s_imp_bad = true; return; }
-      memcpy(s_imp_buf + s_imp_len, up.buf, up.currentSize);
+      if (s_imp_len + up.currentSize > LS_TEST_IMPORT_MAX) {
+        s_imp_bad = true;
+        snprintf(s_imp_err, sizeof(s_imp_err), "file too large");
+        closeImportFile(true);
+        return;
+      }
+      if (s_imp_file.write(up.buf, up.currentSize) != up.currentSize) {
+        s_imp_bad = true;
+        snprintf(s_imp_err, sizeof(s_imp_err), "write");
+        closeImportFile(true);
+        return;
+      }
       s_imp_len += up.currentSize;
     } else if (up.status == UPLOAD_FILE_END) {
-      s_imp_ok = localInventoryImportJson(s_imp_buf, s_imp_len, s_imp_err, sizeof(s_imp_err)) == LS_OK;
+      if (s_imp_file_ok) { s_imp_file.close(); s_imp_file_ok = false; }
+      if (!s_imp_bad)
+        s_imp_ok = localInventoryImportFile(LS_IMPORT_TMP_PATH, s_imp_err,
+                                            sizeof(s_imp_err)) == LS_OK;
+      SD.remove(LS_IMPORT_TMP_PATH);
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+      s_imp_bad = true;
+      snprintf(s_imp_err, sizeof(s_imp_err), "aborted");
+      closeImportFile(true);
     }
   });
 

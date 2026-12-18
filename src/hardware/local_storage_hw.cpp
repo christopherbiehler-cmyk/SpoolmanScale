@@ -24,6 +24,7 @@
 #include "services/local_store_internal.h"
 #include "services/prefs_store.h"
 #include "web/web_access.h"
+#include "web/web_jobs.h"
 static const esp_partition_t* s_part = nullptr;
 static LsIo s_io;
 static LsStore* s_store = nullptr;
@@ -143,6 +144,11 @@ static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t
   if (!f) return false;
   return f->seek(off) && f->write(buf, len) == (int)len;
 }
+static bool hwFileRemove(void* ctx, const char* path) {
+  (void)ctx;
+  if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
+  return SD.remove(path);
+}
 LsIo* localStorageIo() { return &s_io; }
 static bool initIo() {
   s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
@@ -158,6 +164,7 @@ static bool initIo() {
   s_io.file_size = hwFileSize;
   s_io.file_read = hwFileRead;
   s_io.file_write = hwFileWrite;
+  s_io.file_remove = hwFileRemove;
   s_io.card_present = sd_available;
   return true;
 }
@@ -180,7 +187,11 @@ static bool allocStorage() {
 }
 static void readCardInventoryId(char* out, size_t n) {
   out[0] = '\0';
-  for (uint8_t slot = 0; slot < 2 && !out[0]; slot++) {
+  uint32_t best_seq = 0;
+  bool have = false;
+  // The newest valid stand names the card's inventory (the same rule
+  // lsStorageBoot uses), not simply the first slot.
+  for (uint8_t slot = 0; slot < 2; slot++) {
     char pth[64];
     lsPathState(slot, pth, sizeof(pth));
     uint8_t hdr[LS_ST_DATA];
@@ -188,8 +199,13 @@ static void readCardInventoryId(char* out, size_t n) {
     if (!s_io.file_read(s_io.ctx, pth, 0, hdr, sizeof(hdr))) continue;
     if (lsGetU32(hdr + LS_ST_OFF_MAGIC) != LS_STATE_MAGIC) continue;
     if (hdr[LS_ST_OFF_VERSION] != LS_FORMAT_VERSION) continue;
-    memcpy(out, hdr + LS_ST_OFF_INV, LS_INV_ID_CHARS);
-    out[LS_INV_ID_CHARS] = '\0';
+    const uint32_t seq = lsGetU32(hdr + LS_ST_OFF_SEQ);
+    if (!have || seq > best_seq) {
+      have = true;
+      best_seq = seq;
+      memcpy(out, hdr + LS_ST_OFF_INV, LS_INV_ID_CHARS);
+      out[LS_INV_ID_CHARS] = '\0';
+    }
   }
   (void)n;
 }
@@ -305,19 +321,7 @@ bool localStorageTestCorruptStands() {
   logSD("LS E LS-06 stands corrupted by test route");
   return lsArchiveTestCorruptStands(s_dev);
 }
-LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size) {
-  if (err && err_size) err[0] = '\0';
-  if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
-  localInventoryLock();
-  if (s_dev->loading || s_dev->wr_phase != LS_WR_IDLE || s_dev->import_store ||
-      s_dev->card_failed) {
-    localInventoryUnlock();
-    if (err && err_size) snprintf(err, err_size, "busy");
-    return LS_ERR_BUSY;
-  }
-  LsStore* ns = nullptr;
-  LsImportIn in = { json, len, s_dev, err, err_size };
-  const LsStatus st = localImportFromJson(in, &ns);
+static LsStatus finishImport(const LsStatus st, LsStore* ns, char* err, size_t err_size) {
   if (st == LS_OK && !lsStorageImportBegin(s_dev, ns)) {
     heap_caps_free(ns);
     localInventoryUnlock();
@@ -330,6 +334,52 @@ LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_
   }
   localInventoryUnlock();
   return st;
+}
+
+static bool importBusy(char* err, size_t err_size) {
+  if (!s_dev->loading && s_dev->wr_phase == LS_WR_IDLE && !s_dev->import_store &&
+      !s_dev->card_failed) return false;
+  if (err && err_size) snprintf(err, err_size, "busy");
+  return true;
+}
+
+LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size) {
+  if (err && err_size) err[0] = '\0';
+  if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
+  localInventoryLock();
+  if (importBusy(err, err_size)) { localInventoryUnlock(); return LS_ERR_BUSY; }
+  LsStore* ns = nullptr;
+  LsImportIn in = { json, len, s_dev, err, err_size };
+  const LsStatus st = localImportFromJson(in, &ns);
+  return finishImport(st, ns, err, err_size);
+}
+
+static size_t importFileRead(void* ctx, char* buf, size_t cap) {
+  File* f = (File*)ctx;
+  return (size_t)f->read((uint8_t*)buf, cap);
+}
+
+static bool importFileRewind(void* ctx) {
+  File* f = (File*)ctx;
+  return f->seek(0);
+}
+
+LsStatus localInventoryImportFile(const char* path, char* err, size_t err_size) {
+  if (err && err_size) err[0] = '\0';
+  if (!s_inited || !s_dev || !s_lock || !path) return LS_ERR_BAD_ARG;
+  localInventoryLock();
+  if (importBusy(err, err_size)) { localInventoryUnlock(); return LS_ERR_BUSY; }
+  File f = SD.open(path, FILE_READ);
+  if (!f) {
+    localInventoryUnlock();
+    if (err && err_size) snprintf(err, err_size, "open");
+    return LS_ERR_IO;
+  }
+  LsImportStream in = { &f, importFileRead, importFileRewind };
+  LsStore* ns = nullptr;
+  const LsStatus st = localImportFromStream(in, s_dev, err, err_size, &ns);
+  f.close();
+  return finishImport(st, ns, err, err_size);
 }
 void localInventoryPrepareOta() {
   if (!s_inited || !s_dev || !s_lock) return;
@@ -391,7 +441,8 @@ static void runActivate() {
     }
   }
   const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
-  const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+  LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+  if (st == LS_OK && !lsStorageJournalPrepare(s_dev)) st = LS_ERR_CARD_BAD;
   s_last_boot = (int)st;
   if (st != LS_OK) { s_inited = false; s_act_state = mapBootStatus(st); return; }
   s_inited = true;
@@ -405,6 +456,7 @@ static bool doSetup() {
   if (!initIo()) return false;
   if (esp_reset_reason() == ESP_RST_BROWNOUT) { logSD("LS W reset_reason=brownout"); }
   LsStatus st;
+  bool fresh = false;
   char id[LS_INV_ID_CHARS + 1u] = "";
   if (s_io.card_present && lsStorageCardHasInventory(&s_io)) {
     readCardInventoryId(id, sizeof(id));
@@ -415,7 +467,12 @@ static bool doSetup() {
   } else {
     const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
     st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+    fresh = true;
   }
+  // A boot has not loaded the stand yet (released_seq is still 0), so only a
+  // fresh setup starts the journal here; the idle loop prepares after load.
+  if (st == LS_OK && fresh && !lsStorageJournalPrepare(s_dev)) st = LS_ERR_CARD_BAD;
+  s_last_boot = (int)st;
   s_inited = (st == LS_OK);
   return s_inited;
 }
@@ -471,7 +528,8 @@ void localStorageTick() {
     s_pending = 0;
     if (allocStorage() && initIo()) {
       const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
-      const LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+      LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
+      if (st == LS_OK && !lsStorageJournalPrepare(s_dev)) st = LS_ERR_CARD_BAD;
       s_inited = (st == LS_OK);
       localCatalogResetScan();
       if (s_inited) prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
@@ -494,7 +552,10 @@ void localStorageTick() {
   if (!s_inited || !s_dev || !s_lock) return;
   bool calm = s_test_calm;
   if (!calm) {
-    calm = !tag_present && !webBrowserSeenWithin(LS_QUIET_MS) && !backendListBusy() &&
+    // The web server runs in this loop, so no request is in flight during a
+    // tick; an open page polling every few seconds is not "a request active"
+    // (N-03) and must not keep the stand and journal sectors from advancing.
+    calm = !tag_present && !backendListBusy() && webJobState() != WJS_RUNNING &&
            displayQuietFor(LS_QUIET_MS);
   }
   const uint32_t now = (uint32_t)millis();
@@ -514,6 +575,7 @@ void localStorageTick() {
     if (tnow > 1000000000) prefsPutUInt("ls_stand_ts", (uint32_t)tnow);
   }
   if (s_import_old && s_dev && s_dev->store != s_import_old && s_dev->wr_phase == LS_WR_IDLE) {
+    prefsPutString(LS_NVS_INV_ID, s_dev->store->inventory_id);
     heap_caps_free(s_import_old);
     s_import_old = nullptr;
     logSD("Import: new stand active");
@@ -863,8 +925,8 @@ size_t localStorageTestJson(char* out, size_t n) {
     writing ? "schreibe Stand" : "", boot, phase, (unsigned)seq, (unsigned)stand,
     dirty ? "true" : "false", failed, (int)active,
     (unsigned)(s_dev->archive ? s_dev->archive->count : 0), (unsigned)hist,
-    (unsigned)millis(), (unsigned)esp_get_free_heap_size(),
-    (unsigned)esp_get_minimum_free_heap_size(),
+    (unsigned)millis(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
     (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
     (unsigned)heap_caps_get_total_size(MALLOC_CAP_SPIRAM),
     (s_dev && s_dev->import_store) ? "true" : "false");
