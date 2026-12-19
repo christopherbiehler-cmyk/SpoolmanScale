@@ -34,6 +34,11 @@
 #define LS_ARCHIVE_INDEX_HEADER_BYTES   64u
 #define LS_ARCHIVE_INDEX_FILE_BYTES     (LS_ARCHIVE_INDEX_HEADER_BYTES + LS_ARCHIVE_INDEX_BYTES * LS_MAX_ARCHIVE_SPOOLS)
 #define LS_COMMENTS_FILE_BYTES          (LS_MAX_COMMENT_BYTES * LS_MAX_ACTIVE_SPOOLS)
+#define LS_FILAMENT_COMMENTS_FILE_BYTES (LS_MAX_COMMENT_BYTES * LS_MAX_FILAMENTS)
+#define LS_VENDOR_COMMENTS_FILE_BYTES   (LS_MAX_COMMENT_BYTES * LS_MAX_VENDORS)
+#define LS_VENDOR_COLD_FILE_BYTES       (LS_VENDOR_COLD_SLOT * LS_MAX_VENDORS)
+#define LS_FILAMENT_COLD_FILE_BYTES     (LS_FILAMENT_COLD_SLOT * LS_MAX_FILAMENTS)
+#define LS_SPOOL_COLD_FILE_BYTES        (LS_SPOOL_COLD_SLOT * LS_MAX_ACTIVE_SPOOLS)
 #define LS_HISTORY_FILE_BYTES           (1024u * 1024u)
 #define LS_HISTORY_FILE_EVENTS          (LS_HISTORY_FILE_BYTES / LS_HISTORY_EVENT_BYTES)
 #define LS_EXPORT_SLOT_BYTES            (4u * 1024u * 1024u)
@@ -53,7 +58,20 @@
 #define LS_PATH_INFO                    "/spoolmanscale/inventory/info.json"
 #define LS_PATH_ARCHIVE                 "/spoolmanscale/inventory/archive.bin"
 #define LS_PATH_ARCHIVE_INDEX           "/spoolmanscale/inventory/archive_index.bin"
+#define LS_PATH_ARCHIVE_NEW             "/spoolmanscale/inventory/archive.new"
+#define LS_PATH_ARCHIVE_INDEX_NEW       "/spoolmanscale/inventory/archive_index.new"
 #define LS_PATH_COMMENTS                "/spoolmanscale/inventory/comments.bin"
+#define LS_PATH_COMMENTS_NEW            "/spoolmanscale/inventory/comments.new"
+#define LS_PATH_FILAMENT_COMMENTS       "/spoolmanscale/inventory/filament_comments.bin"
+#define LS_PATH_FILAMENT_COMMENTS_NEW   "/spoolmanscale/inventory/filament_comments.new"
+#define LS_PATH_VENDOR_COMMENTS         "/spoolmanscale/inventory/vendor_comments.bin"
+#define LS_PATH_VENDOR_COMMENTS_NEW     "/spoolmanscale/inventory/vendor_comments.new"
+#define LS_PATH_VENDOR_COLD             "/spoolmanscale/inventory/vendor_cold.bin"
+#define LS_PATH_VENDOR_COLD_NEW         "/spoolmanscale/inventory/vendor_cold.new"
+#define LS_PATH_FILAMENT_COLD           "/spoolmanscale/inventory/filament_cold.bin"
+#define LS_PATH_FILAMENT_COLD_NEW       "/spoolmanscale/inventory/filament_cold.new"
+#define LS_PATH_SPOOL_COLD              "/spoolmanscale/inventory/spool_cold.bin"
+#define LS_PATH_SPOOL_COLD_NEW          "/spoolmanscale/inventory/spool_cold.new"
 #define LS_PATH_HISTORY_1               "/spoolmanscale/inventory/history_0001.bin"
 #define LS_PATH_README                  "/spoolmanscale/README.txt"
 #define LS_PATH_CATALOG_A               "/spoolmanscale/catalog/spoolmandb_a.bin"
@@ -76,6 +94,7 @@ struct LsIo {
   bool (*file_write)(void* ctx, const char* path, uint32_t off, const uint8_t* buf, uint32_t len);
   bool (*file_remove)(void* ctx, const char* path);
   bool card_present;
+  bool (*file_rename)(void* ctx, const char* from, const char* to);
 };
 
 struct LsBootCfg {
@@ -130,6 +149,7 @@ struct LsStorage {
   uint32_t card_count_hint;
   uint8_t has_inventory;
   uint8_t foreign_journal;  // journal holds entries of another inventory (LS-08)
+  uint8_t load_fail[2];     // stand A/B failed CRC or reading during load
   uint8_t card_failed;      // LS-04 after repeated verify/write failures
   LsStatus boot_status;
 
@@ -141,6 +161,7 @@ struct LsStorage {
   uint8_t wr_slot;
   uint8_t wr_import;
   uint8_t wr_failures;
+  uint32_t wr_retry_ms;
   uint32_t wr_piece;
   uint32_t wr_vpiece;
   uint32_t wr_seq;
@@ -152,6 +173,8 @@ struct LsStorage {
   uint32_t wr_crc_acc;
   uint32_t wr_vcrc_acc;
   LsStore* import_store;
+  LsStore* abandoned_import;  // failed import store, freed by the device glue
+  uint8_t import_archive;     // W1: stage archive, cold and comment files as *.new until the stand is verified
   uint32_t last_stand_seq;
   uint32_t dirty_since_ms;
   uint8_t force_write;
@@ -160,6 +183,8 @@ struct LsStorage {
   // History file in use.
   uint32_t hist_file;
   uint32_t hist_used;
+  // Archive record scratch (PSRAM): hot + cold + comments, 4 KB.
+  uint8_t arch_buf[LS_ARCHIVE_RECORD_BYTES];
 };
 
 void lsPathState(uint8_t slot, char* out, size_t n);
@@ -168,6 +193,27 @@ void lsPathHistoryFile(uint32_t file, char* out, size_t n);
 
 // Whether the card already carries an inventory under /spoolmanscale.
 bool lsStorageCardHasInventory(const LsIo* io);
+
+// Pure card probe for setup/boot decisions (K1): tells apart an empty card,
+// our own inventory, another inventory, a newer/older format, unreadable heads
+// and marker files without a valid stand. Never writes to the card.
+enum LsCardProbeState : uint8_t {
+  LS_CARD_NONE = 0,
+  LS_CARD_OWN = 1,
+  LS_CARD_FOREIGN = 2,
+  LS_CARD_NEWER = 3,
+  LS_CARD_OLDER = 4,
+  LS_CARD_UNREADABLE = 5,
+  LS_CARD_BROKEN = 6,
+};
+struct LsCardProbeInfo {
+  uint8_t state;
+  char inventory_id[LS_INV_ID_CHARS + 1u];
+  uint32_t seq;
+};
+LsCardProbeInfo lsStorageProbeCard(const LsIo* io, const char* expected_id);
+// Wipes the flash journal only (explicit user reset/wipe).
+bool lsStorageJournalWipe(const LsIo* io);
 
 // Creates /spoolmanscale/ with all files in fixed size, a random inventory
 // id from random_bits and the first empty stand. Files that exist are never
@@ -196,14 +242,32 @@ void lsStorageJournalRelease(LsStorage* dev, uint32_t upto_seq);
 void lsStorageStep(LsStorage* dev, bool calm, uint32_t now_ms, bool busy = false);
 
 // Import: write new_store as a new stand (head last), verify, then switch.
+// During parsing cold/comment/archive files are staged in *.new files; they
+// replace the active files only when the new stand verified successfully.
+LsStatus lsStorageImportStagePrepare(LsStorage* dev);
+void lsStorageImportStageAbort(LsStorage* dev);
 bool lsStorageImportBegin(LsStorage* dev, LsStore* new_store);
 bool lsStorageImportPending(const LsStorage* dev);
 
 // Further fixed-size files on the card.
 LsStatus lsStorageCommentWrite(LsStorage* dev, uint32_t slot, const char* text);
 LsStatus lsStorageCommentRead(LsStorage* dev, uint32_t slot, char* out, size_t out_size);
+// Entity kind: LS_TYPE_SPOOL, LS_TYPE_FILAMENT or LS_TYPE_VENDOR.
+LsStatus lsStorageCommentWriteFor(LsStorage* dev, uint8_t type, uint32_t slot, const char* text);
+LsStatus lsStorageCommentReadFor(LsStorage* dev, uint8_t type, uint32_t slot, char* out, size_t out_size);
+// Cold field files (long fields, extras).
+LsStatus lsStorageColdWrite(LsStorage* dev, uint8_t type, uint32_t slot, const void* rec);
+LsStatus lsStorageColdRead(LsStorage* dev, uint8_t type, uint32_t slot, void* rec);
 LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
                              const LsFilamentRec& fil, const LsVendorRec& ven);
+LsStatus lsStorageArchiveAddEx(LsStorage* dev, const LsSpoolRec& spool,
+                               const LsFilamentRec& fil, const LsVendorRec& ven,
+                               const char* const comments[3]);
+LsStatus lsStorageArchiveBatchAddEx(LsStorage* dev, const LsSpoolRec& spool,
+                                    const LsFilamentRec& fil, const LsVendorRec& ven,
+                                    const char* const comments[3]);
+LsStatus lsStorageArchiveCommentRead(LsStorage* dev, uint32_t slot, uint8_t which,
+                                     char* out, size_t out_size);
 // Batch archive write (import): add a record to the archive file and the
 // in-memory index without touching the index file, then commit the index file
 // once. The record and index files are each opened once per batch instead of
@@ -212,8 +276,10 @@ LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
 LsStatus lsStorageArchiveBatchAdd(LsStorage* dev, const LsSpoolRec& spool,
                                   const LsFilamentRec& fil, const LsVendorRec& ven);
 LsStatus lsStorageArchiveBatchCommit(LsStorage* dev);
-LsStatus lsStorageArchiveRead(const LsStorage* dev, uint32_t slot, LsSpoolRec& spool,
+LsStatus lsStorageArchiveRead(LsStorage* dev, uint32_t slot, LsSpoolRec& spool,
                               LsFilamentRec& fil, LsVendorRec& ven);
+// Re-reads the active archive index into PSRAM (abort of a staged import).
+LsStatus lsStorageArchiveReload(LsStorage* dev);
 // Removes the archive entry at slot, moving the last record into the gap.
 LsStatus lsStorageArchiveRemove(LsStorage* dev, uint32_t slot);
 // Empties the archive index (new header with count 0; import).

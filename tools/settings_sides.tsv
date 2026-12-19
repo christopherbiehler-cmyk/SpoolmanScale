@@ -104,6 +104,7 @@ ls_backup	internal	-	-	the local inventory's last browser backup (epoch seconds)
 ls_base	web	-	web/pages/page_inventory.cpp:/api/inventory/base	the base address for QR label links
 ls_created	internal	-	-	when the local inventory was first set up (epoch seconds)
 ls_export_seq	internal	-	-	the seq last written to an export slot
+ls_elen*	internal	-	-	exported JSON length per slot for C-19 tail padding
 ls_export_slot	internal	-	-	the export slot written last (1..7)
 ls_export_time	internal	-	-	when an export slot was last written (epoch seconds)
 ls_inv_id	internal	-	-	the inventory id kept in NVS for the microSD card
@@ -224,6 +225,8 @@ zero_offset	device	ui/factor_screen.cpp:saveTareOffset	-	set while calibrating
 @site	services/server_sets.cpp	keyOf(i,keyOf(SLOT_NAME,keyOf(SLOT_PROFILE,keyOf(SLOT_SM_AUTH,s.active,s.parked	SLOTS.active,SLOTS.parked	every key of a server set, active and parked
 @site	services/label_layout.cpp	k.version,k.preset,k.fields,k.options,k.id_share	LL_KEYS.version,LL_KEYS.preset,LL_KEYS.fields,LL_KEYS.options,LL_KEYS.id_share	one layout per label kind
 @site	services/label_printer.cpp	key	px*	the print offset per printer, keyed by its address
+@site	hardware/local_export_hw.cpp	lkey	ls_elen*	exported JSON length per export slot
+@site	web/pages/page_inventory.cpp	lkey	ls_elen*	exported JSON length read when downloading an export slot
 @site	services/settings_registry.cpp	s.id	-	the registry's own ids, each a row of this list
 @site	services/tag_read_mode.cpp	f.mode_key,f->mode_key,f.seen_key,f->seen_key,f.switch_key	s_families.mode_key,s_families.seen_key,s_families.switch_key	one set of keys per tag family
 @site	services/wifi_known.cpp	ks,kp	wk_*	one SSID and password per remembered network

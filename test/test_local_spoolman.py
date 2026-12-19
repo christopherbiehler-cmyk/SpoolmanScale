@@ -49,19 +49,19 @@ int main() {
   assert(lsStoreAddFilament(&g_st, f) == LS_OK);
   LsSpoolRec s = {};
   s.id = 12; strcpy(s.ss_key, "KEY00012"); s.filament_id = 3;
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
-  s.remaining_weight = 1000.0f; s.initial_weight = 1000.0f; s.spool_weight = 196.0f;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.used_weight = 0.0f; s.initial_weight = 1000.0f; s.spool_weight = 196.0f;
   strcpy(s.location, "Shelf A");
   assert(lsStoreAddSpool(&g_st, s) == LS_OK);
 
   LsCatalogIo cio = { nullptr, nullptr, 0 };
-  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio, nullptr, nullptr, nullptr, nullptr };
+  LsSpoolmanCtx ctx = { &g_st, &g_arch, commitApply, &g_st, cio, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
   char out[2048];
 
   // health / info
   assert(call(ctx, "GET", "/api/v1/health", nullptr, nullptr, out, sizeof(out)) == 200);
   assert(call(ctx, "GET", "/api/v1/info", nullptr, nullptr, out, sizeof(out)) == 200);
-  assert(strstr(out, "0.27.0") != nullptr);
+  assert(strstr(out, "0.27.1") != nullptr);
 
   // field list is empty before any definition
   assert(call(ctx, "GET", "/api/v1/field/spool", nullptr, nullptr, out, sizeof(out)) == 200);
@@ -87,7 +87,7 @@ int main() {
 
   // streaming list equals the buffered list
   {
-    char work[768];
+    char work[2048];
     LsSpoolmanListStream* ls = nullptr;
     LsSpoolmanListBegin b = { &ctx, "allow_archived=false", work, sizeof(work) };
     assert(lsSpoolmanListBegin(b, &ls));
@@ -116,7 +116,7 @@ int main() {
 
   // streaming filament/vendor/location lists match the buffered lists
   {
-    char work[1024];
+    char work[2048];
     const char* want[3] = { "Matte Black", "Bambu Lab", "Shelf A" };
     const LsListKind kind[3] = { LS_LIST_FILAMENT, LS_LIST_VENDOR, LS_LIST_LOCATION };
     for (int k = 0; k < 3; k++) {
@@ -169,7 +169,7 @@ int main() {
     const char* id13 = strstr(out, "\"id\":13");
     assert(id12 != nullptr && id13 != nullptr && id13 < id12);
 
-    char work[768];
+    char work[2048];
     LsSpoolmanListStream* ls = nullptr;
     LsSpoolmanListBegin b = { &ctx, "allow_archived=false&sort=id:desc&limit=1", work, sizeof(work) };
     assert(lsSpoolmanListBegin(b, &ls));
@@ -250,6 +250,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store.cpp"),
                     str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/local_spoolman.cpp"),
+                    str(root / "src/services/local_spoolman_body.cpp"),
                     str(root / "src/services/local_spoolman_stream.cpp"),
                     str(root / "src/services/local_list_stream.cpp"),
                     str(root / "src/services/local_spoolman_json.cpp"),

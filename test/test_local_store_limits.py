@@ -21,9 +21,9 @@ static LsSpoolRec spool(uint32_t id, const char* key) {
   LsSpoolRec s = {};
   s.id = id;
   strcpy(s.ss_key, key);
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED;
   s.filament_id = 1;
-  s.remaining_weight = 100.0f;
+  s.used_weight = 100.0f;
   return s;
 }
 

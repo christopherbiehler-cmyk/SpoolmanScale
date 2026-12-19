@@ -44,7 +44,7 @@ static size_t memRead(void* ctx, char* buf, size_t cap) {
 static bool memRewind(void* ctx) { ((MemIn*)ctx)->pos = 0; return true; }
 
 static const char* JSON_OK = R"JSON({
- "format_version": 1, "inventory_id": "7K3M9QPX", "exported_at": 1734000000,
+ "format_version": 2, "inventory_id": "7K3M9QPX", "exported_at": 1734000000,
  "vendors": [{"id": 7, "name": "Bambu Lab", "empty_spool_weight": 196,
               "extra": {"ss_key": "KEYV0007"}}],
  "filaments": [{"id": 3, "name": "Matte Black", "material": "PLA", "density": 1.24,
@@ -93,8 +93,18 @@ int main() {
   assert(ven.id == 7 && strcmp(ven.name, "Bambu Lab") == 0);
   assert(lsStorageArchiveRead(&g_dev, 1, sp, fil, ven) == LS_OK);
   assert(sp.id == 101 && strcmp(sp.ss_key, "AR000002") == 0);
-  // The batch commit wrote the index file: header (count=2), then both entries.
+  // The staged files are not active before the new stand is verified.
   uint8_t ihdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
+  assert(g_io.file_read(g_io.ctx, LS_PATH_ARCHIVE_INDEX, 0, ihdr, sizeof(ihdr)));
+  assert(lsGetU32(ihdr) == LS_ARCHIVE_INDEX_MAGIC);
+  assert(lsGetU32(ihdr + 8) == 0);
+  // The import becomes a new stand; the old one stays valid until verified.
+  assert(lsStorageImportBegin(&g_dev, ns));
+  pump();
+  assert(g_dev.store == ns);
+  assert(g_dev.wr_phase == LS_WR_IDLE);
+  assert(ns->seq >= 1 && ns->marks_complete_from == ns->seq);
+  // Commit moved the staged index into place: header (count=2), then both entries.
   assert(g_io.file_read(g_io.ctx, LS_PATH_ARCHIVE_INDEX, 0, ihdr, sizeof(ihdr)));
   assert(lsGetU32(ihdr) == LS_ARCHIVE_INDEX_MAGIC);
   assert(lsGetU32(ihdr + 8) == 2);
@@ -106,12 +116,6 @@ int main() {
   assert(e0.spool_id == 100);
   memcpy(&e1, ibuf + LS_ARCHIVE_INDEX_BYTES, LS_ARCHIVE_INDEX_BYTES);
   assert(e1.spool_id == 101);
-  // The import becomes a new stand; the old one stays valid until verified.
-  assert(lsStorageImportBegin(&g_dev, ns));
-  pump();
-  assert(g_dev.store == ns);
-  assert(g_dev.wr_phase == LS_WR_IDLE);
-  assert(ns->seq >= 1 && ns->marks_complete_from == ns->seq);
 
   // Streaming import yields the same store and archive from a seekable source.
   {
@@ -127,9 +131,12 @@ int main() {
     LsSpoolRec asp; LsFilamentRec afil; LsVendorRec aven;
     assert(lsStorageArchiveRead(&g_dev, 1, asp, afil, aven) == LS_OK);
     assert(asp.id == 101 && strcmp(asp.ss_key, "AR000002") == 0);
-    free(ns2);
+    // Finish the staged stream import like the device glue does.
+    assert(lsStorageImportBegin(&g_dev, ns2));
+    pump();
+    assert(g_dev.store == ns2 && !g_dev.import_archive);
     // Missing required lists, truncation and trailing garbage are refused.
-    const char* no_lists = "{\"format_version\":1,\"inventory_id\":\"7K3M9QPX\"}";
+    const char* no_lists = "{\"format_version\":2,\"inventory_id\":\"7K3M9QPX\"}";
     mi = MemIn{ no_lists, strlen(no_lists), 0 };
     ns2 = nullptr;
     assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) != LS_OK);
@@ -140,7 +147,7 @@ int main() {
     ns2 = nullptr;
     assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) != LS_OK);
     assert(ns2 == nullptr);
-    const char* garbage = "{\"format_version\":1,\"inventory_id\":\"7K3M9QPX\",\"vendors\":[],\"filaments\":[],\"spools\":[]} x";
+    const char* garbage = "{\"format_version\":2,\"inventory_id\":\"7K3M9QPX\",\"vendors\":[],\"filaments\":[],\"spools\":[]} x";
     mi = MemIn{ garbage, strlen(garbage), 0 };
     ns2 = nullptr;
     assert(localImportFromStream(stream, &g_dev, err, sizeof(err), &ns2) != LS_OK);
@@ -148,16 +155,16 @@ int main() {
   }
 
   // Invalid files answer LS-13 style messages with field and entry.
-  const char* bad_ver = R"({"format_version":2,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[]})";
+  const char* bad_ver = R"({"format_version":3,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[]})";
   in.json = bad_ver; in.len = strlen(bad_ver);
   ns = nullptr;
   assert(localImportFromJson(in, &ns) != LS_OK);
   assert(strcmp(err, "format_version") == 0 && ns == nullptr);
-  const char* bad_spool = R"({"format_version":1,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[{"remaining_weight":1}]})";
+  const char* bad_spool = R"({"format_version":2,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[{"remaining_weight":1}]})";
   in.json = bad_spool; in.len = strlen(bad_spool);
   assert(localImportFromJson(in, &ns) != LS_OK);
   assert(strcmp(err, "spool.id: entry 1") == 0 && ns == nullptr);
-  const char* bad_arch = R"({"format_version":1,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[],"archive":[{"remaining_weight":1}]})";
+  const char* bad_arch = R"({"format_version":2,"inventory_id":"7K3M9QPX","vendors":[],"filaments":[],"spools":[],"archive":[{"remaining_weight":1}]})";
   in.json = bad_arch; in.len = strlen(bad_arch);
   assert(localImportFromJson(in, &ns) != LS_OK);
   assert(strcmp(err, "archive.id: entry 1") == 0 && ns == nullptr);
@@ -185,6 +192,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_import.cpp"),
                     str(root / "src/services/local_import_stream.cpp"),
                     str(root / "src/services/local_storage.cpp"),
+                    str(root / "src/services/local_storage_archive.cpp"),
                     str(root / "src/services/local_store_format.cpp"),
                     str(root / "src/services/local_store_entries.cpp"),
                     str(root / "src/services/local_store.cpp"),

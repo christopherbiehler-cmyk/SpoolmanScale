@@ -8,6 +8,7 @@
 
 #include "hardware/sd_logger.h"
 #include "services/local_catalog.h"
+#include "services/loop_task.h"
 #include "services/local_store_internal.h"
 
 // ------------------------------------------------------------
@@ -200,15 +201,20 @@ static bool catHwRead(void* ctx, uint32_t off, uint8_t* buf, uint32_t len) {
 
 bool localCatalogReadSync(uint32_t off, uint8_t* buf, uint32_t len) {
   if (!s_cat_req_mtx || !s_cat_done || s_cat_slot < 0) return false;
-  if (xSemaphoreTake(s_cat_req_mtx, portMAX_DELAY) != pdTRUE) return false;
+  // Loop path: read directly, never wait on a semaphore only the loop gives (K4b).
+  if (onLoopTask()) {
+    return catIo().file_read && catIo().file_read(catIo().ctx, catalogPath(s_cat_slot), off, buf, len);
+  }
+  if (xSemaphoreTake(s_cat_req_mtx, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
   (void)xSemaphoreTake(s_cat_done, 0);   // drop a stale give
   s_cat_req_off = off;
   s_cat_req_len = len;
   s_cat_req_dst = buf;
   s_cat_req_res = 0;
   s_cat_req = true;
-  (void)xSemaphoreTake(s_cat_done, portMAX_DELAY);
-  const bool ok = (s_cat_req_res == len);
+  const bool got = xSemaphoreTake(s_cat_done, pdMS_TO_TICKS(5000)) == pdTRUE;
+  if (!got) s_cat_req = false;
+  const bool ok = got && (s_cat_req_res == len);
   xSemaphoreGive(s_cat_req_mtx);
   return ok;
 }

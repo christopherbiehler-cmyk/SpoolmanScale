@@ -45,18 +45,18 @@ static bool hasBaseUrl(const char* base_url) {
 // (N-13, C-10: about 16 KB). Allocated in PSRAM.
 #define LS_LOCAL_BUF_SIZE 16384u
 
-static char* s_local_buf = nullptr;
-
-static char* localBuf() {
-  if (!s_local_buf) s_local_buf = (char*)heap_caps_malloc(LS_LOCAL_BUF_SIZE, MALLOC_CAP_SPIRAM);
-  return s_local_buf;
-}
+struct PsramBuf {
+  char* p;
+  explicit PsramBuf(size_t n) : p((char*)heap_caps_malloc(n, MALLOC_CAP_SPIRAM)) {}
+  ~PsramBuf() { if (p) heap_caps_free(p); }
+  PsramBuf(const PsramBuf&) = delete;
+  PsramBuf& operator=(const PsramBuf&) = delete;
+};
 
 // One active spool with its filament and vendor as JSON, streamed one entry at
 // a time (N-13). The three records total 1280 bytes and the field names plus
 // escaping headroom put the worst realistic case near 2 KB; 4 KB leaves margin.
 #define LS_LIST_CHUNK_BYTES 4096u
-static char s_list_chunk[LS_LIST_CHUNK_BYTES];
 
 static bool spoolmanIsLocal(const char* base_url) {
   return base_url && strncmp(base_url, BP_LOCAL_URL, sizeof(BP_LOCAL_URL) - 1) == 0;
@@ -115,7 +115,8 @@ static void smBegin(BackendHttp& http, const String& url) {
 
 static int patchJson(const String& url, const String& body, uint32_t timeout_ms) {
   if (url.startsWith(BP_LOCAL_URL)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     return buf ? spoolmanLocal("PATCH", url, body, buf, LS_LOCAL_BUF_SIZE) : -1;
   }
   BackendHttp http;
@@ -129,7 +130,8 @@ static int patchJson(const String& url, const String& body, uint32_t timeout_ms)
 
 static int putJson(const String& url, const String& body, uint32_t timeout_ms) {
   if (url.startsWith(BP_LOCAL_URL)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     return buf ? spoolmanLocal("PUT", url, body, buf, LS_LOCAL_BUF_SIZE) : -1;
   }
   BackendHttp http;
@@ -143,7 +145,8 @@ static int putJson(const String& url, const String& body, uint32_t timeout_ms) {
 
 static int postJson(const String& url, const String& body, uint32_t timeout_ms) {
   if (url.startsWith(BP_LOCAL_URL)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     return buf ? spoolmanLocal("POST", url, body, buf, LS_LOCAL_BUF_SIZE) : -1;
   }
   BackendHttp http;
@@ -165,7 +168,8 @@ static int postJsonDoc(const String& url, const String& body, JsonDocument& doc,
   if (out_err) *out_err = DeserializationError::Ok;
 
   if (url.startsWith(BP_LOCAL_URL)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     if (!buf) return -1;
     const int code = spoolmanLocal("POST", url, body, buf, LS_LOCAL_BUF_SIZE);
     if (code == 200 || code == 201) {
@@ -192,7 +196,8 @@ static int postJsonDoc(const String& url, const String& body, JsonDocument& doc,
 
 static int deleteReq(const String& url, uint32_t timeout_ms) {
   if (url.startsWith(BP_LOCAL_URL)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     return buf ? spoolmanLocal("DELETE", url, String(), buf, LS_LOCAL_BUF_SIZE) : -1;
   }
   BackendHttp http;
@@ -217,30 +222,46 @@ static int getJson(const String& url, JsonDocument& doc, uint32_t timeout_ms,
     const bool vendor_list   = pathlen == 14 && !strncmp(p, "/api/v1/vendor", 14);
     const bool location_list = pathlen == 16 && !strncmp(p, "/api/v1/location", 16);
     const bool catalog_index = pathlen == 29 && !strncmp(p, "/api/v1/external/manufacturer", 29);
+    const bool catalog_filament = pathlen == 25 && !strncmp(p, "/api/v1/external/filament", 25);
     if (spool_list) {
       LsSpoolmanCtx ctx;
       if (!localStorageSpoolmanCtx(&ctx)) return -1;
+      PsramBuf chunk(LS_LIST_CHUNK_BYTES);
+      if (!chunk.p) { localStorageReleaseReader(); return -1; }
       LocalSpoolStream lss;
-      if (!lss.begin(ctx, query, s_list_chunk, sizeof(s_list_chunk))) return -1;
+      if (!lss.begin(ctx, query, chunk.p, LS_LIST_CHUNK_BYTES)) { localStorageReleaseReader(); return -1; }
       localInventoryLock();
       DeserializationError e = filter
           ? deserializeJson(doc, lss, DeserializationOption::Filter(*filter))
           : deserializeJson(doc, lss);
       localInventoryUnlock();
+      localStorageReleaseReader();
       if (out_err) *out_err = e;
       return e ? -2 : 200;
     }
-    if (catalog_index) {
+    if (catalog_index || catalog_filament) {
       const int st = localStorageCatalogStatus();
       if (st == 0) return 404;
       if (st == 2) return 422;
       LsCatalogIo cio;
       if (!localStorageCatalogIo(&cio)) return 404;
-      LocalCatalogIndexStream lcis;
-      if (!lcis.begin(cio, s_list_chunk, sizeof(s_list_chunk))) return 422;
-      DeserializationError e = filter
-          ? deserializeJson(doc, lcis, DeserializationOption::Filter(*filter))
-          : deserializeJson(doc, lcis);
+      DeserializationError e = DeserializationError::Ok;
+      if (catalog_index) {
+        PsramBuf chunk(LS_LIST_CHUNK_BYTES);
+        if (!chunk.p) return 422;
+        LocalCatalogIndexStream lcis;
+        if (!lcis.begin(cio, chunk.p, LS_LIST_CHUNK_BYTES)) return 422;
+        e = filter ? deserializeJson(doc, lcis, DeserializationOption::Filter(*filter))
+                   : deserializeJson(doc, lcis);
+      } else {
+        char wbuf[768];
+        LocalCatalogStream lcs;
+        if (!lcs.begin(cio, queryVal(qmark ? qmark : "", "manufacturer").c_str(),
+                       queryVal(qmark ? qmark : "", "material").c_str(), wbuf, sizeof(wbuf)))
+          return 422;
+        e = filter ? deserializeJson(doc, lcs, DeserializationOption::Filter(*filter))
+                   : deserializeJson(doc, lcs);
+      }
       if (out_err) *out_err = e;
       return e ? -2 : 200;
     }
@@ -250,17 +271,21 @@ static int getJson(const String& url, JsonDocument& doc, uint32_t timeout_ms,
       const LsListKind kind = filament_list ? LS_LIST_FILAMENT
                             : vendor_list   ? LS_LIST_VENDOR
                                             : LS_LIST_LOCATION;
+      PsramBuf chunk(LS_LIST_CHUNK_BYTES);
+      if (!chunk.p) { localStorageReleaseReader(); return -1; }
       LocalListStream lls;
-      if (!lls.begin(ctx, query, kind, s_list_chunk, sizeof(s_list_chunk))) return -1;
+      if (!lls.begin(ctx, query, kind, chunk.p, LS_LIST_CHUNK_BYTES)) { localStorageReleaseReader(); return -1; }
       localInventoryLock();
       DeserializationError e = filter
           ? deserializeJson(doc, lls, DeserializationOption::Filter(*filter))
           : deserializeJson(doc, lls);
       localInventoryUnlock();
+      localStorageReleaseReader();
       if (out_err) *out_err = e;
       return e ? -2 : 200;
     }
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     if (!buf) return -1;
     const int code = spoolmanLocal("GET", url, String(), buf, LS_LOCAL_BUF_SIZE);
     if (code != 200) return code;
@@ -308,8 +333,10 @@ int spoolmanGetStreamed(const char* base_url, const char* path, uint32_t timeout
       if (st == 2) return 422;
       LsCatalogIo cio;
       if (!localStorageCatalogIo(&cio)) return 404;
+      PsramBuf chunk(LS_LIST_CHUNK_BYTES);
+      if (!chunk.p) return 422;
       LocalCatalogIndexStream lcis;
-      if (!lcis.begin(cio, s_list_chunk, sizeof(s_list_chunk))) return 422;
+      if (!lcis.begin(cio, chunk.p, LS_LIST_CHUNK_BYTES)) return 422;
       return read(lcis, ctx) ? 200 : -2;
     }
     if (strncmp(path, "/api/v1/external/filament", 25) == 0) {
@@ -324,7 +351,8 @@ int spoolmanGetStreamed(const char* base_url, const char* path, uint32_t timeout
                       queryVal(path, "material").c_str(), wbuf, sizeof(wbuf))) return 422;
       return read(lcs, ctx) ? 200 : -2;
     }
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     if (!buf) return -1;
     const int code = spoolmanLocal("GET", String(base_url) + path, String(), buf, LS_LOCAL_BUF_SIZE);
     if (code != 200) return code;
@@ -446,7 +474,8 @@ int spoolmanFindSpoolByExtraField(const char* base_url, const char* key, const c
 int spoolmanHasTagApi(const char* base_url, uint32_t timeout_ms) {
   if (!hasBaseUrl(base_url)) return -1;
   if (spoolmanIsLocal(base_url)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     return buf ? spoolmanLocal("GET", String(base_url) + "/api/v1/tag/reader", String(), buf, LS_LOCAL_BUF_SIZE) : -1;
   }
   // The reader registry is the cheapest thing to ask for: it takes no
@@ -533,7 +562,8 @@ int spoolmanGetSpoolFieldsJson(const char* base_url, JsonDocument& doc,
 int spoolmanGetHealthCode(const char* base_url, uint32_t timeout_ms) {
   if (!hasBaseUrl(base_url)) return -1;
   if (spoolmanIsLocal(base_url)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     return buf ? spoolmanLocal("GET", String(base_url) + "/api/v1/health", String(), buf, LS_LOCAL_BUF_SIZE) : -1;
   }
 
@@ -561,7 +591,8 @@ bool spoolmanGetVersion(const char* base_url, char* out_version, size_t out_size
   if (out_version && out_size > 0) out_version[0] = '\0';
   if (!hasBaseUrl(base_url) || !out_version || out_size == 0) return false;
   if (spoolmanIsLocal(base_url)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     if (!buf) return false;
     const int code = spoolmanLocal("GET", String(base_url) + "/api/v1/info", String(), buf, LS_LOCAL_BUF_SIZE);
     if (code != 200) return false;
@@ -704,7 +735,8 @@ int spoolmanCreateSpool(const char* base_url, int filament_id, float initial_wei
       "{\"filament_id\":%d,\"initial_weight\":%.0f,\"remaining_weight\":%.0f}",
       filament_id, initial_weight, remaining_weight);
   if (spoolmanIsLocal(base_url)) {
-    char* buf = localBuf();
+    PsramBuf lb(LS_LOCAL_BUF_SIZE);
+    char* buf = lb.p;
     if (!buf) return -1;
     const int code = spoolmanLocal("POST", String(base_url) + "/api/v1/spool", String(lbody), buf, LS_LOCAL_BUF_SIZE);
     if ((code == 200 || code == 201) && out_spool_id) {

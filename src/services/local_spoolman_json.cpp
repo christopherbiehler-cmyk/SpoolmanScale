@@ -67,13 +67,12 @@ void jwF(Jw* w, float v) {
   jwRaw(w, h);
 }
 
-// ISO 8601 UTC "YYYY-MM-DDTHH:MM:SSZ" from epoch seconds; 0 -> empty string.
+// ISO 8601 UTC "YYYY-MM-DDTHH:MM:SSZ" from epoch seconds; 0 -> null.
 static void isoTime(uint32_t epoch, char out[24]) {
   out[0] = '\0';
   if (epoch == 0) return;
   const uint32_t days = epoch / 86400u;
   const uint32_t sec = epoch % 86400u;
-  // days since 1970-01-01 to year/month/day (Howard Hinnant's civil algorithm).
   uint32_t z = days + 719468u;
   const uint32_t era = (z >= 146097u) ? z / 146097u : 0u;
   const uint32_t doe = z - era * 146097u;
@@ -96,17 +95,67 @@ void jwDate(Jw* w, uint32_t epoch) {
   else jwRaw(w, "null");
 }
 
+const char* lsFieldTypeName(uint8_t ft) {
+  switch (ft) {
+    case LS_FT_INT: return "integer";
+    case LS_FT_FLOAT: return "float";
+    case LS_FT_BOOL: return "boolean";
+    case LS_FT_INT_RANGE: return "integer_range";
+    case LS_FT_FLOAT_RANGE: return "float_range";
+    case LS_FT_DATETIME: return "datetime";
+    case LS_FT_CHOICE: return "choice";
+    default: return "text";
+  }
+}
+
+uint8_t lsFieldTypeFromName(const char* name) {
+  if (!name) return LS_FT_TEXT;
+  if (!strcmp(name, "integer") || !strcmp(name, "int")) return LS_FT_INT;
+  if (!strcmp(name, "float")) return LS_FT_FLOAT;
+  if (!strcmp(name, "boolean") || !strcmp(name, "bool")) return LS_FT_BOOL;
+  if (!strcmp(name, "integer_range")) return LS_FT_INT_RANGE;
+  if (!strcmp(name, "float_range")) return LS_FT_FLOAT_RANGE;
+  if (!strcmp(name, "datetime")) return LS_FT_DATETIME;
+  if (!strcmp(name, "choice")) return LS_FT_CHOICE;
+  return LS_FT_TEXT;
+}
+
+static void jwNullableColor(Jw* w, const char* s) {
+  if (!s || !s[0]) { jwRaw(w, "null"); return; }
+  const char* p = s;
+  if (*p == '#') p++;
+  char out[24]; size_t o = 0;
+  for (; *p && o + 1 < sizeof(out); p++) {
+    char c = *p;
+    if (c >= 'a' && c <= 'f') c = (char)(c - 'a' + 'A');
+    out[o++] = c;
+  }
+  out[o] = '\0';
+  jwStr(w, out);
+}
+
+static void jwNullableColorList(Jw* w, const char* s) {
+  if (!s || !s[0]) { jwRaw(w, "null"); return; }
+  char out[160]; size_t o = 0;
+  for (const char* p = s; *p && o + 1 < sizeof(out); p++) {
+    char c = *p;
+    if (c == ' ' || c == '#') continue;
+    if (c >= 'a' && c <= 'f') c = (char)(c - 'a' + 'A');
+    out[o++] = c;
+  }
+  out[o] = '\0';
+  jwStr(w, out);
+}
+
 // ------------------------------------------------------------
-//  Extra fields as a JSON object (values are raw strings)
+//  Extra fields (Spoolman stores JSON-encoded strings)
 // ------------------------------------------------------------
 
 static void jwExtra(Jw* w, const LsExtra& e, const char* ss_key, const uint32_t* old_ids, uint8_t old_count) {
   jwCh(w, '{');
   bool first = true;
   if (ss_key && ss_key[0]) {
-    jwStr(w, "ss_key");
-    jwCh(w, ':');
-    jwStr(w, ss_key);
+    jwStr(w, "ss_key"); jwCh(w, ':'); jwStr(w, ss_key);
     first = false;
   }
   if (old_ids && old_count) {
@@ -117,38 +166,28 @@ static void jwExtra(Jw* w, const LsExtra& e, const char* ss_key, const uint32_t*
       strncat(list, h, sizeof(list) - strlen(list) - 1);
     }
     if (!first) jwCh(w, ',');
-    jwStr(w, "ss_old_ids");
-    jwCh(w, ':');
-    jwStr(w, list);
+    jwStr(w, "ss_old_ids"); jwCh(w, ':'); jwStr(w, list);
     first = false;
   }
-  struct Cur { const uint8_t* d; size_t len; size_t pos; const uint8_t* k; size_t klen; const uint8_t* v; size_t vlen; } c =
-      { e.data, e.len, 0, nullptr, 0, nullptr, 0 };
-  auto next = [](Cur& c) -> bool {
-    if (c.pos >= c.len) return false;
-    size_t p = c.pos;
-    size_t kl = c.d[p++];
-    if (p + kl + 2 > c.len) return false;
-    const uint8_t* kp = c.d + p;
-    p += kl;
-    size_t vl = (size_t)c.d[p] | ((size_t)c.d[p + 1] << 8);
-    p += 2;
-    if (p + vl > c.len) return false;
-    c.k = kp; c.klen = kl; c.v = c.d + p; c.vlen = vl; c.pos = p + vl;
-    return true;
-  };
-  while (next(c)) {
+  size_t pos = 0;
+  const uint8_t* d = e.data;
+  while (pos < e.len) {
+    const size_t kl = d[pos++];
+    if (pos + kl + 2 > e.len) break;
+    const char* kp = (const char*)(d + pos);
+    pos += kl;
+    const size_t vl = (size_t)d[pos] | ((size_t)d[pos + 1] << 8);
+    pos += 2;
+    if (pos + vl > e.len) break;
     char key[LS_EXTRA_KEY_MAX + 1u];
     char val[LS_EXTRA_VALUE_MAX + 1u];
-    const size_t kn = c.klen > LS_EXTRA_KEY_MAX ? LS_EXTRA_KEY_MAX : c.klen;
-    const size_t vn = c.vlen > LS_EXTRA_VALUE_MAX ? LS_EXTRA_VALUE_MAX : c.vlen;
-    memcpy(key, c.k, kn);
-    key[kn] = '\0';
-    memcpy(val, c.v, vn);
-    val[vn] = '\0';
+    const size_t kn = kl > LS_EXTRA_KEY_MAX ? LS_EXTRA_KEY_MAX : kl;
+    const size_t vn = vl > LS_EXTRA_VALUE_MAX ? LS_EXTRA_VALUE_MAX : vl;
+    memcpy(key, kp, kn); key[kn] = '\0';
+    memcpy(val, d + pos, vn); val[vn] = '\0';
+    pos += vl;
     if (!first) jwCh(w, ',');
-    jwStr(w, key);
-    jwCh(w, ':');
+    jwStr(w, key); jwCh(w, ':');
     jwStr(w, val);
     first = false;
   }
@@ -156,108 +195,197 @@ static void jwExtra(Jw* w, const LsExtra& e, const char* ss_key, const uint32_t*
 }
 
 // ------------------------------------------------------------
+//  Tags
+// ------------------------------------------------------------
+
+static void jwTagList(Jw* w, const LsStore* store, uint8_t owner_type, uint32_t owner_id) {
+  jwCh(w, '[');
+  bool first = true;
+  if (store) {
+    for (uint32_t i = 0; i < LS_MAX_TAGS; i++) {
+      const LsTagRec* t = &store->tags[i];
+      if (!t->uid_len || t->owner_type != owner_type || t->owner_id != owner_id) continue;
+      char uid[LS_UID_CHARS_MAX + 1u];
+      lsUidUnpack(t->uid, t->uid_len, uid, sizeof(uid));
+      if (!first) jwCh(w, ',');
+      first = false;
+      jwCh(w, '{');
+      jwStr(w, "uid"); jwCh(w, ':'); jwStr(w, uid); jwCh(w, ',');
+      jwStr(w, "format"); jwCh(w, ':'); jwStr(w, t->format); jwCh(w, ',');
+      jwStr(w, "added"); jwCh(w, ':'); jwDate(w, t->added);
+      jwCh(w, '}');
+    }
+  }
+  jwCh(w, ']');
+}
+
+// ------------------------------------------------------------
 //  Records to JSON
 // ------------------------------------------------------------
 
-void jwVendor(Jw* w, const LsVendorRec& v) {
+static void jwKey(Jw* w, bool* first, const char* key) {
+  if (!*first) jwCh(w, ',');
+  *first = false;
+  jwStr(w, key);
+  jwCh(w, ':');
+}
+
+static void jwOptStr(Jw* w, bool* first, const char* key, const char* val) {
+  if (!val || !val[0]) return;
+  jwKey(w, first, key);
+  jwStr(w, val);
+}
+
+static void jwOptColor(Jw* w, bool* first, const char* key, const char* val) {
+  if (!val || !val[0]) return;
+  jwKey(w, first, key);
+  jwNullableColor(w, val);
+}
+
+static void jwOptColorList(Jw* w, bool* first, const char* key, const char* val) {
+  if (!val || !val[0]) return;
+  jwKey(w, first, key);
+  jwNullableColorList(w, val);
+}
+
+static void jwOptNum(Jw* w, bool* first, const char* key, bool present, float val) {
+  if (!present) return;
+  jwKey(w, first, key);
+  jwF(w, val);
+}
+
+static void jwOptInt(Jw* w, bool* first, const char* key, bool present, int32_t val) {
+  if (!present) return;
+  jwKey(w, first, key);
+  jwI(w, val);
+}
+
+void jwVendor(Jw* w, const LsVendorRec& v, const LsJsonCtx* jc) {
+  bool first = true;
   jwCh(w, '{');
-  jwStr(w, "id"); jwCh(w, ':'); jwU(w, v.id); jwCh(w, ',');
-  jwStr(w, "registered"); jwCh(w, ':'); jwDate(w, v.updated_at); jwCh(w, ',');
-  jwStr(w, "name"); jwCh(w, ':'); jwStr(w, v.name); jwCh(w, ',');
-  jwStr(w, "empty_spool_weight"); jwCh(w, ':');
-  if (v.valid & LS_VENV_EMPTY_SPOOL_WEIGHT) jwF(w, v.empty_spool_weight); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "extra"); jwCh(w, ':'); jwExtra(w, v.extra, v.ss_key, nullptr, 0);
+  jwKey(w, &first, "id"); jwU(w, v.id);
+  jwKey(w, &first, "registered"); jwDate(w, v.updated_at);
+  jwKey(w, &first, "name"); jwStr(w, v.name);
+  if (jc && jc->vendor_comment && jc->vendor_comment[0]) {
+    jwKey(w, &first, "comment"); jwStr(w, jc->vendor_comment);
+  }
+  jwOptNum(w, &first, "empty_spool_weight", (v.valid & LS_VENV_EMPTY_SPOOL_WEIGHT) != 0,
+           v.empty_spool_weight);
+  jwOptStr(w, &first, "external_id", v.external_id);
+  jwKey(w, &first, "extra"); jwExtra(w, v.extra, v.ss_key, nullptr, 0);
   jwCh(w, '}');
 }
 
-void jwFilament(Jw* w, const LsFilamentRec& f, const LsVendorRec* v) {
+void jwFilament(Jw* w, const LsFilamentRec& f, const LsVendorRec* v, const LsJsonCtx* jc) {
+  bool first = true;
   jwCh(w, '{');
-  jwStr(w, "id"); jwCh(w, ':'); jwU(w, f.id); jwCh(w, ',');
-  jwStr(w, "registered"); jwCh(w, ':'); jwDate(w, f.updated_at); jwCh(w, ',');
-  jwStr(w, "name"); jwCh(w, ':'); jwStr(w, f.name); jwCh(w, ',');
-  jwStr(w, "vendor"); jwCh(w, ':');
-  if (v) jwVendor(w, *v);
+  jwKey(w, &first, "id"); jwU(w, f.id);
+  jwKey(w, &first, "registered"); jwDate(w, f.updated_at);
+  jwKey(w, &first, "name"); jwStr(w, f.name);
+  jwKey(w, &first, "vendor");
+  if (v) jwVendor(w, *v, jc);
   else { jwRaw(w, "{"); jwStr(w, "id"); jwCh(w, ':'); jwU(w, f.vendor_id); jwRaw(w, "}"); }
-  jwCh(w, ',');
-  jwStr(w, "material"); jwCh(w, ':'); jwStr(w, f.material); jwCh(w, ',');
-  jwStr(w, "price"); jwCh(w, ':');
-  if (f.valid & LS_FILV_PRICE) jwF(w, f.price); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "density"); jwCh(w, ':'); jwF(w, f.density); jwCh(w, ',');
-  jwStr(w, "diameter"); jwCh(w, ':'); jwF(w, f.diameter); jwCh(w, ',');
-  jwStr(w, "weight"); jwCh(w, ':');
-  if (f.valid & LS_FILV_WEIGHT) jwF(w, f.weight); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "spool_weight"); jwCh(w, ':');
-  if (f.valid & LS_FILV_SPOOL_WEIGHT) jwF(w, f.spool_weight); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "article_number"); jwCh(w, ':'); jwStr(w, f.article_number); jwCh(w, ',');
-  jwStr(w, "settings_extruder_temp"); jwCh(w, ':');
-  if (f.valid & LS_FILV_EXTRUDER_TEMP) jwI(w, f.extruder_temp); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "settings_bed_temp"); jwCh(w, ':');
-  if (f.valid & LS_FILV_BED_TEMP) jwI(w, f.bed_temp); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "color_hex"); jwCh(w, ':');
-  if (f.color_hex[0]) jwStr(w, f.color_hex); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "multi_color_hexes"); jwCh(w, ':'); jwStr(w, f.multi_color_hexes); jwCh(w, ',');
-  jwStr(w, "multi_color_direction"); jwCh(w, ':'); jwStr(w, f.multi_color_direction); jwCh(w, ',');
-  jwStr(w, "external_id"); jwCh(w, ':'); jwStr(w, f.external_id); jwCh(w, ',');
-  jwStr(w, "extra"); jwCh(w, ':'); jwExtra(w, f.extra, f.ss_key, nullptr, 0);
+  jwKey(w, &first, "material"); jwStr(w, f.material);
+  jwOptNum(w, &first, "price", (f.valid & LS_FILV_PRICE) != 0, f.price);
+  jwKey(w, &first, "density"); jwF(w, f.density);
+  jwKey(w, &first, "diameter"); jwF(w, f.diameter);
+  jwOptNum(w, &first, "weight", (f.valid & LS_FILV_WEIGHT) != 0, f.weight);
+  jwOptNum(w, &first, "spool_weight", (f.valid & LS_FILV_SPOOL_WEIGHT) != 0, f.spool_weight);
+  jwOptStr(w, &first, "article_number", f.article_number);
+  jwOptInt(w, &first, "settings_extruder_temp", (f.valid & LS_FILV_EXTRUDER_TEMP) != 0, f.extruder_temp);
+  jwOptInt(w, &first, "settings_bed_temp", (f.valid & LS_FILV_BED_TEMP) != 0, f.bed_temp);
+  jwOptColor(w, &first, "color_hex", f.color_hex);
+  jwOptColorList(w, &first, "multi_color_hexes", f.multi_color_hexes);
+  jwOptStr(w, &first, "multi_color_direction", f.multi_color_direction);
+  jwOptStr(w, &first, "external_id", f.external_id);
+  if (jc && jc->filament_comment && jc->filament_comment[0]) {
+    jwKey(w, &first, "comment"); jwStr(w, jc->filament_comment);
+  }
+  jwKey(w, &first, "extra"); jwExtra(w, f.extra, f.ss_key, nullptr, 0);
+  jwKey(w, &first, "tags"); jwTagList(w, jc ? jc->store : nullptr, LS_TYPE_FILAMENT, f.id);
   jwCh(w, '}');
+}
+
+static void jwLengths(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, bool* first) {
+  float used_m = 0.0f, rem_m = 0.0f;
+  if (!lsSpoolUsedLength(s, f, &used_m, &rem_m)) return;
+  jwKey(w, first, "used_length"); jwF(w, used_m);
+  jwKey(w, first, "remaining_length"); jwF(w, rem_m);
 }
 
 void jwSpool(Jw* w, const LsSpoolRec& s, const LsFilamentRec* f, const LsVendorRec* v,
-             const char* base_url) {
+             const LsJsonCtx* jc) {
+  LsJsonCtx fctx = {};
+  if (jc) fctx = *jc;
+  bool first = true;
   jwCh(w, '{');
-  jwStr(w, "id"); jwCh(w, ':'); jwU(w, s.id); jwCh(w, ',');
-  jwStr(w, "registered"); jwCh(w, ':'); jwDate(w, s.registered ? s.registered : s.updated_at); jwCh(w, ',');
-  jwStr(w, "filament"); jwCh(w, ':');
-  if (f) jwFilament(w, *f, v);
+  jwKey(w, &first, "id"); jwU(w, s.id);
+  jwKey(w, &first, "registered"); jwDate(w, s.registered ? s.registered : s.updated_at);
+  jwKey(w, &first, "filament");
+  if (f) jwFilament(w, *f, v, &fctx);
   else { jwRaw(w, "{"); jwStr(w, "id"); jwCh(w, ':'); jwU(w, s.filament_id); jwRaw(w, "}"); }
-  jwCh(w, ',');
-  jwStr(w, "remaining_weight"); jwCh(w, ':');
-  if (s.valid & LS_SPV_REMAINING) jwF(w, s.remaining_weight); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "initial_weight"); jwCh(w, ':');
-  if (s.valid & LS_SPV_INITIAL) jwF(w, s.initial_weight); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "spool_weight"); jwCh(w, ':');
-  if (s.valid & LS_SPV_SPOOL_WEIGHT) jwF(w, s.spool_weight); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "used_weight"); jwCh(w, ':');
-  if ((s.valid & LS_SPV_INITIAL) && (s.valid & LS_SPV_REMAINING)) jwF(w, s.initial_weight - s.remaining_weight);
-  else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "location"); jwCh(w, ':');
-  if (s.location[0]) jwStr(w, s.location); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "lot_nr"); jwCh(w, ':');
-  if (s.lot_nr[0]) jwStr(w, s.lot_nr); else jwRaw(w, "null");
-  jwCh(w, ',');
-  jwStr(w, "archived"); jwCh(w, ':'); jwRaw(w, s.archived ? "true" : "false"); jwCh(w, ',');
-  jwStr(w, "last_used"); jwCh(w, ':'); jwDate(w, s.last_used); jwCh(w, ',');
-  jwStr(w, "first_used"); jwCh(w, ':'); jwDate(w, s.first_used); jwCh(w, ',');
-  jwStr(w, "extra"); jwCh(w, ':'); jwExtra(w, s.extra, s.ss_key, s.old_ids, s.old_id_count); jwCh(w, ',');
-  jwStr(w, "tags"); jwCh(w, ':');
-  jwCh(w, '[');
-  for (uint8_t i = 0; i < s.tag_count && i < LS_MAX_TAGS_PER_SPOOL; i++) {
-    if (i) jwCh(w, ',');
-    jwCh(w, '{');
-    jwStr(w, "uid"); jwCh(w, ':'); jwStr(w, s.tags[i].uid); jwCh(w, ',');
-    jwStr(w, "format"); jwCh(w, ':');
-    jwStr(w, s.tags[i].format == LS_TAGFMT_BAMBU ? "bambu" : "ntag");
-    jwCh(w, '}');
+  jwOptNum(w, &first, "price", (s.valid & LS_SPV_PRICE) != 0, s.price);
+  const float used = (s.valid & LS_SPV_USED) ? s.used_weight : 0.0f;
+  jwKey(w, &first, "used_weight"); jwF(w, used);
+  if (s.valid & LS_SPV_INITIAL) {
+    jwKey(w, &first, "remaining_weight"); jwF(w, lsSpoolRemainingWeight(s));
+    jwKey(w, &first, "initial_weight"); jwF(w, s.initial_weight);
   }
-  jwCh(w, ']');
-  if (base_url && base_url[0]) {
+  jwOptNum(w, &first, "spool_weight", (s.valid & LS_SPV_SPOOL_WEIGHT) != 0, s.spool_weight);
+  jwLengths(w, s, f, &first);
+  jwOptStr(w, &first, "location", s.location);
+  jwOptStr(w, &first, "lot_nr", s.lot_nr);
+  if (jc && jc->spool_comment && jc->spool_comment[0]) {
+    jwKey(w, &first, "comment"); jwStr(w, jc->spool_comment);
+  }
+  jwKey(w, &first, "archived"); jwRaw(w, s.archived ? "true" : "false");
+  if (s.last_used) { jwKey(w, &first, "last_used"); jwDate(w, s.last_used); }
+  if (s.first_used) { jwKey(w, &first, "first_used"); jwDate(w, s.first_used); }
+  jwKey(w, &first, "extra"); jwExtra(w, s.extra, s.ss_key, s.old_ids, s.old_id_count);
+  jwKey(w, &first, "tags"); jwTagList(w, jc ? jc->store : nullptr, LS_TYPE_SPOOL, s.id);
+  if (jc && jc->base_url && jc->base_url[0]) {
     char url[160];
-    snprintf(url, sizeof(url), "%s/s/%s", base_url, s.ss_key);
-    jwCh(w, ',');
-    jwStr(w, "url"); jwCh(w, ':'); jwStr(w, url);
+    snprintf(url, sizeof(url), "%s/s/%s", jc->base_url, s.ss_key);
+    jwKey(w, &first, "url"); jwStr(w, url);
   }
   jwCh(w, '}');
 }
 
+static const char* entityName(uint8_t t) {
+  return t == LS_TYPE_FILAMENT ? "filament" : t == LS_TYPE_VENDOR ? "vendor" : "spool";
+}
+
+void jwFieldDef(Jw* w, const LsFieldDef& fd) {
+  jwCh(w, '{');
+  jwStr(w, "id"); jwCh(w, ':'); jwU(w, fd.id); jwCh(w, ',');
+  jwStr(w, "key"); jwCh(w, ':'); jwStr(w, fd.key); jwCh(w, ',');
+  jwStr(w, "name"); jwCh(w, ':'); jwStr(w, fd.name); jwCh(w, ',');
+  jwStr(w, "field_type"); jwCh(w, ':'); jwStr(w, lsFieldTypeName(fd.field_type)); jwCh(w, ',');
+  jwStr(w, "default_value"); jwCh(w, ':'); jwStr(w, fd.default_value); jwCh(w, ',');
+  jwStr(w, "choices"); jwCh(w, ':'); jwCh(w, '[');
+  if (fd.choices[0]) {
+    const char* p = fd.choices;
+    bool first = true;
+    while (*p) {
+      const char* comma = strchr(p, ',');
+      const size_t n = comma ? (size_t)(comma - p) : strlen(p);
+      if (!first) jwCh(w, ',');
+      first = false;
+      char item[LS_FIELDDEF_CHOICES_MAX];
+      const size_t c = n < sizeof(item) - 1 ? n : sizeof(item) - 1;
+      memcpy(item, p, c); item[c] = '\0';
+      jwStr(w, item);
+      if (!comma) break;
+      p = comma + 1;
+    }
+  }
+  jwCh(w, ']'); jwCh(w, ',');
+  jwStr(w, "multi_choice"); jwCh(w, ':'); jwRaw(w, fd.multi_choice ? "true" : "false"); jwCh(w, ',');
+  jwStr(w, "unit"); jwCh(w, ':');
+  if (fd.unit[0]) jwStr(w, fd.unit); else jwRaw(w, "null");
+  jwCh(w, ',');
+  jwStr(w, "order"); jwCh(w, ':'); jwI(w, fd.order); jwCh(w, ',');
+  jwStr(w, "entity_type"); jwCh(w, ':'); jwStr(w, entityName(fd.entity_type ? fd.entity_type : fd.target)); jwCh(w, ',');
+  jwStr(w, "target"); jwCh(w, ':'); jwStr(w, entityName(fd.target));
+  jwCh(w, '}');
+}

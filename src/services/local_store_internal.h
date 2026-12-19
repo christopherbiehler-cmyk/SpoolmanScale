@@ -22,7 +22,9 @@
 #define LS_SEC_OFF_CRC        12u
 #define LS_SEC_HEADER_BYTES   16u
 
-// State image offsets.
+// State image offsets. Every segment starts on a 4 KB piece boundary; the
+// gaps between the data size and the next segment are zero padding (each
+// record stays in one piece).
 #define LS_ST_OFF_MAGIC        0u
 #define LS_ST_OFF_VERSION      4u
 #define LS_ST_OFF_INV          8u
@@ -33,23 +35,37 @@
 #define LS_ST_OFF_SPOOLMAX     28u
 #define LS_ST_OFF_CRC          32u
 #define LS_ST_OFF_BASE         36u
+#define LS_ST_OFF_CURRENCY     40u
+#define LS_ST_OFF_ROUND        48u
 #define LS_ST_DATA             64u
-// Every segment starts on a 4 KB piece boundary; the gaps between the data
-// size and the next segment are zero padding (each record stays in one piece).
+
 #define LS_ST_VENDOR_BYTES     (LS_MAX_VENDORS * LS_VENDOR_RECORD_BYTES)
 #define LS_ST_FILAMENT_BYTES   (LS_MAX_FILAMENTS * LS_FILAMENT_RECORD_BYTES)
 #define LS_ST_SPOOL_BYTES      (LS_MAX_ACTIVE_SPOOLS * LS_SPOOL_RECORD_BYTES)
+#define LS_ST_TAG_BYTES        (LS_MAX_TAGS * LS_TAG_RECORD_BYTES)
 #define LS_ST_FIELD_BYTES      (LS_MAX_FIELD_DEFS * LS_FIELD_DEF_RECORD_BYTES)
+#define LS_ST_CHOICES_BYTES    (LS_MAX_FIELD_DEFS * LS_FIELDDEF_CHOICES_MAX)
 #define LS_ST_MARK_BYTES       (LS_DELETE_MARKS * LS_DELETE_MARK_BYTES)
 #define LS_ST_CONSUMER_BYTES   (LS_CONSUMER_SLOTS * LS_CONSUMER_BYTES)
+
 #define LS_ST_OFF_VENDORS      4096u
-#define LS_ST_OFF_FILAMENTS    32768u
-#define LS_ST_OFF_SPOOLS       237568u
-#define LS_ST_OFF_FIELDDEFS    442368u
-#define LS_ST_OFF_MARKS        446464u
-#define LS_ST_OFF_CONSUMERS    462848u
-#define LS_ST_END              466944u
+#define LS_ST_OFF_FILAMENTS    20480u
+#define LS_ST_OFF_SPOOLS       122880u
+#define LS_ST_OFF_TAGS         176128u
+#define LS_ST_OFF_FIELDDEFS    307200u
+#define LS_ST_OFF_CHOICES      311296u
+#define LS_ST_OFF_MARKS        315392u
+#define LS_ST_OFF_CONSUMERS    331776u
+#define LS_ST_END              335872u
 static_assert(LS_ST_END == LS_STATE_BYTES, "state layout matches LS_STATE_BYTES");
+static_assert(LS_ST_OFF_VENDORS + LS_ST_VENDOR_BYTES <= LS_ST_OFF_FILAMENTS, "vendor segment fits");
+static_assert(LS_ST_OFF_FILAMENTS + LS_ST_FILAMENT_BYTES <= LS_ST_OFF_SPOOLS, "filament segment fits");
+static_assert(LS_ST_OFF_SPOOLS + LS_ST_SPOOL_BYTES <= LS_ST_OFF_TAGS, "spool segment fits");
+static_assert(LS_ST_OFF_TAGS + LS_ST_TAG_BYTES <= LS_ST_OFF_FIELDDEFS, "tag segment fits");
+static_assert(LS_ST_OFF_FIELDDEFS + LS_ST_FIELD_BYTES <= LS_ST_OFF_CHOICES, "field defs fit");
+static_assert(LS_ST_OFF_CHOICES + LS_ST_CHOICES_BYTES <= LS_ST_OFF_MARKS, "field choices fit");
+static_assert(LS_ST_OFF_MARKS + LS_ST_MARK_BYTES <= LS_ST_OFF_CONSUMERS, "marks fit");
+static_assert(LS_ST_OFF_CONSUMERS + LS_ST_CONSUMER_BYTES <= LS_ST_END, "consumers fit");
 
 // Field ids carried inside an LS_ENTRY_FIELDS payload.
 enum LsFieldId : uint8_t {
@@ -72,7 +88,7 @@ enum LsFieldId : uint8_t {
   LS_FID_ARTICLE_NUMBER = 32,
   LS_FID_EXTERNAL_ID = 33,
   LS_FID_FILAMENT_ID = 40,
-  LS_FID_REMAINING_WEIGHT = 41,
+  LS_FID_REMAINING_WEIGHT = 41,  // used_weight (kept id for replay of tests)
   LS_FID_INITIAL_WEIGHT = 42,
   LS_FID_SPOOL_WEIGHT = 43,
   LS_FID_REGISTERED = 44,
@@ -84,16 +100,30 @@ enum LsFieldId : uint8_t {
   LS_FID_TAGS = 50,
   LS_FID_OLD_IDS = 51,
   LS_FID_EXTRA = 52,
+  LS_FID_USED_WEIGHT = 53,
 };
 
 // Restore entry payload (LS_ENTRY_RESTORE): flags, the seq of an optional
-// recreated vendor and filament, then those records and the spool record.
+// recreated vendor and filament, then those hot records, cold records and the
+// spool hot record (existing layout kept for replay compatibility).
 #define LS_RESTORE_OFF_FLAGS       0u
 #define LS_RESTORE_OFF_VENDOR_SEQ  1u
 #define LS_RESTORE_OFF_FIL_SEQ     5u
 #define LS_RESTORE_OFF_RECORDS     9u
 #define LS_RESTORE_FLAG_VENDOR     1u
 #define LS_RESTORE_FLAG_FILAMENT   2u
+
+// Archive record internal layout (fixed 4 KB).
+#define LS_AR_OFF_SPOOL      0u
+#define LS_AR_OFF_FIL        128u
+#define LS_AR_OFF_VEN        384u
+#define LS_AR_OFF_COLD_SPOOL 512u
+#define LS_AR_OFF_COLD_FIL   (LS_AR_OFF_COLD_SPOOL + LS_SPOOL_COLD_BYTES)
+#define LS_AR_OFF_COLD_VEN   (LS_AR_OFF_COLD_FIL + LS_FILAMENT_COLD_BYTES)
+#define LS_AR_OFF_COMMENTS   (LS_AR_OFF_COLD_VEN + LS_VENDOR_COLD_BYTES)
+#define LS_AR_OFF_CRC        (LS_ARCHIVE_RECORD_BYTES - 4u)
+#define LS_AR_COMMENT_SPACE  (LS_AR_OFF_CRC - LS_AR_OFF_COMMENTS)
+static_assert(LS_AR_OFF_COMMENTS < LS_AR_OFF_CRC, "archive comments fit");
 
 // Little-endian writer / reader over a fixed byte buffer.
 struct LsW {

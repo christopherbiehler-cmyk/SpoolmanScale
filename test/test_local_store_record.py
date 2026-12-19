@@ -21,6 +21,7 @@ static LsVendorRec makeVendor() {
   v.valid = LS_VENV_EMPTY_SPOOL_WEIGHT;
   strcpy(v.name, "Bambu Lab");
   v.empty_spool_weight = 196.0f;
+  strcpy(v.external_id, "vendor-ext");
   lsExtraSet(&v.extra, "note", "hello");
   return v;
 }
@@ -58,10 +59,10 @@ static LsSpoolRec makeSpool() {
   strcpy(s.ss_key, "7K3M9QPX");
   s.rev_seq = 50;
   s.updated_at = 1734000123u;
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT |
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT |
             LS_SPV_REGISTERED | LS_SPV_FIRST_USED | LS_SPV_LAST_USED;
   s.filament_id = 3;
-  s.remaining_weight = 612.0f;
+  s.used_weight = 612.0f;
   s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f;
   s.registered = 1733900000u;
@@ -122,13 +123,19 @@ int main() {
     assert(d.valid == LS_VENV_EMPTY_SPOOL_WEIGHT);
     assert(strcmp(d.name, "Bambu Lab") == 0);
     assert(d.empty_spool_weight == 196.0f);
-    char val[64];
-    assert(lsExtraGet(&d.extra, "note", val, sizeof(val)) && strcmp(val, "hello") == 0);
+    assert(d.external_id[0] == 0 && d.extra.len == 0);  // cold fields not in hot
     uint8_t buf2[LS_VENDOR_RECORD_BYTES];
     assert(lsVendorEncode(d, buf2, sizeof(buf2)) == LS_OK);
     assert(memcmp(buf, buf2, sizeof(buf)) == 0);
-    // The reserve at the end is zero.
-    assert(zeros(buf, 200, sizeof(buf)));
+    assert(zeros(buf, 100, sizeof(buf)));
+    // Cold fields round trip through their own compact record.
+    uint8_t cbuf[LS_VENDOR_COLD_BYTES];
+    assert(lsVendorColdEncode(v, cbuf, sizeof(cbuf)) == LS_OK);
+    LsVendorRec cd;
+    assert(lsVendorColdDecode(cbuf, sizeof(cbuf), cd) == LS_OK);
+    char val[64];
+    assert(strcmp(cd.external_id, "vendor-ext") == 0);
+    assert(lsExtraGet(&cd.extra, "note", val, sizeof(val)) && strcmp(val, "hello") == 0);
     // A newer format version is refused as LS-12 before any CRC check.
     buf[0] = LS_FORMAT_VERSION + 1;
     assert(lsVendorDecode(buf, sizeof(buf), d) == LS_ERR_FORMAT_NEWER);
@@ -156,20 +163,27 @@ int main() {
     assert(d.vendor_id == 7);
     assert(strcmp(d.material, "PLA") == 0);
     assert(strcmp(d.name, "Matte Black") == 0);
-    assert(strcmp(d.article_number, "A-123") == 0);
-    assert(strcmp(d.external_id, "ext-42") == 0);
     assert(strcmp(d.color_hex, "1A1A1AFF") == 0);
-    assert(strcmp(d.multi_color_hexes, "112233,445566") == 0);
     assert(strcmp(d.multi_color_direction, "longitudinal") == 0);
-    assert(d.price == 24.99f && d.density == 1.24f && d.diameter == 1.75f);
+    assert(d.density == 1.24f && d.diameter == 1.75f);
     assert(d.weight == 1000.0f && d.spool_weight == 196.0f);
     assert(d.extruder_temp == 210 && d.bed_temp == 60);
-    char val[64];
-    assert(lsExtraGet(&d.extra, "drying", val, sizeof(val)) && strcmp(val, "55 C, 8 h") == 0);
+    assert(d.article_number[0] == 0 && d.external_id[0] == 0 &&
+           d.multi_color_hexes[0] == 0 && d.extra.len == 0);
     uint8_t buf2[LS_FILAMENT_RECORD_BYTES];
     assert(lsFilamentEncode(d, buf2, sizeof(buf2)) == LS_OK);
     assert(memcmp(buf, buf2, sizeof(buf)) == 0);
-    assert(zeros(buf, 440, sizeof(buf)));
+    assert(zeros(buf, 210, sizeof(buf)));
+    uint8_t cbuf[LS_FILAMENT_COLD_BYTES];
+    assert(lsFilamentColdEncode(f, cbuf, sizeof(cbuf)) == LS_OK);
+    LsFilamentRec cf;
+    assert(lsFilamentColdDecode(cbuf, sizeof(cbuf), cf) == LS_OK);
+    assert(strcmp(cf.article_number, "A-123") == 0);
+    assert(strcmp(cf.external_id, "ext-42") == 0);
+    assert(strcmp(cf.multi_color_hexes, "112233,445566") == 0);
+    assert(cf.price == 24.99f);
+    char val[64];
+    assert(lsExtraGet(&cf.extra, "drying", val, sizeof(val)) && strcmp(val, "55 C, 8 h") == 0);
     for (size_t bit = 0; bit < sizeof(buf) * 8; bit++) {
       uint8_t bad[LS_FILAMENT_RECORD_BYTES];
       memcpy(bad, buf, sizeof(buf));
@@ -190,22 +204,25 @@ int main() {
     assert(d.rev_seq == 50 && d.updated_at == 1734000123u);
     assert(d.valid == s.valid);
     assert(d.filament_id == 3);
-    assert(d.remaining_weight == 612.0f && d.initial_weight == 1000.0f && d.spool_weight == 196.0f);
+    assert(d.used_weight == 612.0f && d.initial_weight == 1000.0f && d.spool_weight == 196.0f);
     assert(d.registered == 1733900000u && d.first_used == 1733900100u && d.last_used == 1734000000u);
     assert(d.archived == 0);
-    assert(d.tag_count == 2);
-    assert(d.tags[0].format == LS_TAGFMT_NTAG && strcmp(d.tags[0].uid, "04:A1:B2:C3:D4:E5:F6") == 0);
-    assert(d.tags[1].format == LS_TAGFMT_BAMBU &&
-           strcmp(d.tags[1].uid, "A1B2C3D4E5F60718293A4B5C6D7E8F90") == 0);
-    assert(d.old_id_count == 3 && d.old_ids[0] == 5 && d.old_ids[1] == 6 && d.old_ids[2] == 7);
+    assert(d.tag_count == 0);
     assert(strcmp(d.location, "Shelf A") == 0);
-    assert(strcmp(d.lot_nr, "LOT-2026") == 0);
-    char val[64];
-    assert(lsExtraGet(&d.extra, "ss_tag", val, sizeof(val)) && strcmp(val, "04A1B2C3D4E5F6") == 0);
+    assert(d.old_id_count == 0 && d.lot_nr[0] == 0 && d.extra.len == 0);
     uint8_t buf2[LS_SPOOL_RECORD_BYTES];
     assert(lsSpoolEncode(d, buf2, sizeof(buf2)) == LS_OK);
     assert(memcmp(buf, buf2, sizeof(buf)) == 0);
-    assert(zeros(buf, 380, sizeof(buf)));
+    LsSpoolRec sfull = s;
+    sfull.price = 19.5f; sfull.valid |= LS_SPV_PRICE;
+    uint8_t cbuf[LS_SPOOL_COLD_BYTES];
+    assert(lsSpoolColdEncode(sfull, cbuf, sizeof(cbuf)) == LS_OK);
+    LsSpoolRec cs;
+    assert(lsSpoolColdDecode(cbuf, sizeof(cbuf), cs) == LS_OK);
+    assert(cs.old_id_count == 3 && cs.old_ids[0] == 5 && cs.old_ids[1] == 6 && cs.old_ids[2] == 7);
+    assert(strcmp(cs.lot_nr, "LOT-2026") == 0 && cs.price == 19.5f);
+    char val[64];
+    assert(lsExtraGet(&cs.extra, "ss_tag", val, sizeof(val)) && strcmp(val, "04A1B2C3D4E5F6") == 0);
     for (size_t bit = 0; bit < sizeof(buf) * 8; bit++) {
       uint8_t bad[LS_SPOOL_RECORD_BYTES];
       memcpy(bad, buf, sizeof(buf));
@@ -286,7 +303,7 @@ int main() {
     assert(lsExtraGet(&e, "last_dried", out, sizeof(out)));
     assert(!lsExtraGet(&e, "missing", out, sizeof(out)));
     // Too long a key or value is refused, not truncated.
-    char longkey[40]; memset(longkey, 'k', sizeof(longkey) - 1); longkey[sizeof(longkey) - 1] = '\0';
+    char longkey[60]; memset(longkey, 'k', sizeof(longkey) - 1); longkey[sizeof(longkey) - 1] = '\0';
     assert(!lsExtraSet(&e, longkey, "x"));
   }
   return 0;

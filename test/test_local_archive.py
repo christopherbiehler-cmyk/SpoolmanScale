@@ -38,9 +38,9 @@ static LsSpoolRec makeSpool(uint32_t id, const char* key, uint32_t rev) {
   s.id = id;
   strcpy(s.ss_key, key);
   s.rev_seq = rev;
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
   s.filament_id = 3;
-  s.remaining_weight = 800.0f;
+  s.used_weight = 800.0f;
   s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f;
   strcpy(s.location, "Shelf A");
@@ -139,6 +139,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I", str(root / "src"), "-I", str(root / "test"),
                     str(cpp),
                     str(root / "src/services/local_storage.cpp"),
+                    str(root / "src/services/local_storage_archive.cpp"),
                     str(root / "src/services/local_store_format.cpp"),
                     str(root / "src/services/local_store_entries.cpp"),
                     str(root / "src/services/local_store.cpp"),

@@ -77,8 +77,8 @@ static LsHistoryEvent lastHistoryEvent() {
 static LsSpoolRec makeSpool(uint32_t id, const char* key, uint32_t fil_id) {
   LsSpoolRec s = {};
   s.id = id; strcpy(s.ss_key, key);
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
-  s.filament_id = fil_id; s.remaining_weight = 800.0f; s.initial_weight = 1000.0f;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.filament_id = fil_id; s.used_weight = 800.0f; s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f; strcpy(s.location, "Shelf A");
   return s;
 }
@@ -125,10 +125,11 @@ static void testArchiveAndChanges() {
   assert(seq == 11 && g_arch.entries[0].rev_seq == seq);
   LsSpoolRec sp; LsFilamentRec fil; LsVendorRec ven;
   assert(lsStorageArchiveRead(&g_dev, 0, sp, fil, ven) == LS_OK);
-  assert(sp.archived == 1 && sp.rev_seq == seq && sp.tag_count == 2);
+  assert(sp.archived == 1 && sp.rev_seq == seq);
+  assert(lsStoreTagCountForOwner(&g_st, LS_TYPE_SPOOL, 12) == 2);
   assert(fil.id == 3 && ven.id == 7);
   assert(lsStoreFindSpoolByTag(&g_st, "04A1B2C3D4E5F6") < 0);
-  assert(lsArchiveFindByTag(&g_arch, "04A1B2C3D4E5F6") == 0);
+  assert(lsArchiveFindByTag(&g_st, &g_arch, "04A1B2C3D4E5F6") == 0);
   assert(g_dev.hist_used == hist0 + LS_HISTORY_EVENT_BYTES);
   LsHistoryEvent ev = lastHistoryEvent();
   assert(ev.kind == LS_HIST_ARCHIVED && ev.seq == seq && ev.before == 0.0f && ev.after == 1.0f);
@@ -165,15 +166,15 @@ static void testRestoreTagsAndLimits() {
   const uint32_t seqBefore = g_st.seq;
   assert(lsArchiveOp(&g_dev, 12, 2, out, sizeof(out)) == 200);
   assert(strstr(out, "\"archived\":false") != nullptr);
-  assert(strstr(out, "\"tag_conflict\":true") != nullptr);
-  assert(strstr(out, "\"tag_count\":1") != nullptr);
+  assert(strstr(out, "\"tag_conflict\":false") != nullptr);
+  assert(strstr(out, "\"tag_count\":2") != nullptr);
   assert(g_arch.count == 0);
   const int slot = lsStoreFindSpoolById(&g_st, 12);
   assert(slot >= 0);
   LsSpoolRec got;
   assert(lsStoreGetSpool(&g_st, slot, got) == LS_OK);
-  assert(got.archived == 0 && got.rev_seq > seqBefore && got.tag_count == 1);
-  assert(strcmp(got.tags[0].uid, "04:11:22:33:44:55:66") == 0);
+  assert(got.archived == 0 && got.rev_seq > seqBefore && got.tag_count == 2);
+  assert(strcmp(got.tags[0].uid, "04A1B2C3D4E5F6") == 0);
   assert(g_st.marks_count == marks0);  // restore is no deletion either
   // Missing filament and vendor came back from the embedded copy.
   const int fs = lsStoreFindFilamentById(&g_st, 3);
@@ -344,13 +345,13 @@ static void testRestoreReplayOverStand() {
   // not its recreated filament/vendor; replaying the restore entry must add
   // them without overwriting the newer spool.
   LsSpoolRec cur = makeSpool(12, "KEY00012", 3);
-  cur.rev_seq = 30; cur.remaining_weight = 555.0f;
+  cur.rev_seq = 30; cur.used_weight = 555.0f;
   assert(lsStoreAddSpool(&g_st, cur) == LS_OK);
   LsVendorRec ven = {}; ven.id = 7; strcpy(ven.ss_key, "KEYV0007"); strcpy(ven.name, "Bambu Lab");
   LsFilamentRec fil = {}; fil.id = 3; strcpy(fil.ss_key, "KEYF0003"); fil.vendor_id = 7;
   strcpy(fil.material, "PLA"); strcpy(fil.name, "Matte Black");
   LsSpoolRec sp = makeSpool(12, "KEY00012", 3);
-  sp.rev_seq = 30; sp.remaining_weight = 999.0f;
+  sp.rev_seq = 30; sp.used_weight = 999.0f;
   const uint16_t plen = (uint16_t)(LS_RESTORE_OFF_RECORDS + LS_VENDOR_RECORD_BYTES +
                                    LS_FILAMENT_RECORD_BYTES + LS_SPOOL_RECORD_BYTES);
   uint8_t pay[LS_RESTORE_OFF_RECORDS + LS_VENDOR_RECORD_BYTES +
@@ -377,7 +378,7 @@ static void testRestoreReplayOverStand() {
   LsSpoolRec now;
   const int sl = lsStoreFindSpoolById(&g_st, 12);
   assert(sl >= 0 && lsStoreGetSpool(&g_st, sl, now) == LS_OK);
-  assert(now.remaining_weight == 555.0f && now.rev_seq == 30);
+  assert(now.used_weight == 555.0f && now.rev_seq == 30);
   const int fl = lsStoreFindFilamentById(&g_st, 3);
   LsFilamentRec fnow;
   assert(lsStoreGetFilament(&g_st, fl, fnow) == LS_OK && fnow.rev_seq == 29);
@@ -406,6 +407,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I", str(root / "src"), "-I", str(root / "test"),
                     str(cpp),
                     str(root / "src/services/local_storage.cpp"),
+                    str(root / "src/services/local_storage_archive.cpp"),
                     str(root / "src/services/local_store_format.cpp"),
                     str(root / "src/services/local_store_entries.cpp"),
                     str(root / "src/services/local_store.cpp"),

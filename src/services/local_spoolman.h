@@ -36,6 +36,14 @@ struct LsSpoolmanCtx {
   int  (*archive_find_tag)(void* ctx, const char* uid);
   int  (*archive_find_id)(void* ctx, uint32_t id);
   bool (*archive_read)(void* ctx, uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven);
+  // Optional card cold-data port (local profile): long fields and comments
+  // live in fixed files on the card and are loaded when an entity is opened.
+  void* cold_ctx;
+  bool (*cold_load)(void* ctx, uint8_t type, int slot, void* rec);
+  bool (*cold_save)(void* ctx, uint8_t type, int slot, const void* rec);
+  const char* (*comment_get)(void* ctx, uint8_t type, int slot);
+  bool (*comment_set)(void* ctx, uint8_t type, int slot, const char* text);
+  const char* (*archive_comment_get)(void* ctx, uint32_t slot, uint8_t which);
 };
 
 struct LsSpoolmanReq {

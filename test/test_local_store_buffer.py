@@ -24,9 +24,9 @@ static LsSpoolRec makeSpool(uint32_t id, const char* key) {
   LsSpoolRec s = {};
   s.id = id;
   strcpy(s.ss_key, key);
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
   s.filament_id = 3;
-  s.remaining_weight = 900.0f;
+  s.used_weight = 900.0f;
   s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f;
   strcpy(s.location, "Shelf A");
@@ -123,9 +123,9 @@ int main() {
   size_t l_f = buildEntry(e_fil, sizeof(e_fil), LS_ENTRY_NEW_FILAMENT, 2, INV, fil_rec, sizeof(fil_rec));
   size_t l_s1 = buildEntry(e_s1, sizeof(e_s1), LS_ENTRY_NEW_SPOOL, 3, INV, sp1_rec, sizeof(sp1_rec));
 
-  // A weighing changes only remaining_weight: payload has exactly one field.
+  // A weighing changes only used_weight: payload has exactly one field.
   LsSpoolRec w_before = sp1, w_after = sp1;
-  w_after.remaining_weight = 812.0f;
+  w_after.used_weight = 812.0f;
   size_t wl = 0;
   assert(lsPatchEncodeSpool(w_before, w_after, ep, sizeof(ep), &wl));
   assert(wl == 15 && (ep[5] | (ep[6] << 8)) == 1);
@@ -133,7 +133,7 @@ int main() {
 
   // Three changes (weight, last_used, updated_at) carry three fields.
   LsSpoolRec p_before = w_after, p_after = w_after;
-  p_after.remaining_weight = 700.0f; p_after.last_used = 200; p_after.updated_at = 200;
+  p_after.used_weight = 700.0f; p_after.last_used = 200; p_after.updated_at = 200;
   size_t pl = 0;
   assert(lsPatchEncodeSpool(p_before, p_after, ep, sizeof(ep), &pl));
   assert((ep[5] | (ep[6] << 8)) == 3);
@@ -167,7 +167,7 @@ int main() {
   assert(lsStoreFindSpoolById(&g_a, 1) < 0);
   LsSpoolRec got;
   assert(lsStoreFindSpoolRec(&g_a, 2, got) == LS_OK);
-  assert(got.remaining_weight == 900.0f && got.rev_seq == 7 && got.updated_at == 103);
+  assert(got.used_weight == 900.0f && got.rev_seq == 7 && got.updated_at == 103);
   assert(lsStoreFindVendorById(&g_a, 7) >= 0);
   assert(lsStoreFindFilamentById(&g_a, 3) >= 0);
   assert(g_a.consumers[0].ack_seq == 5);
@@ -177,7 +177,7 @@ int main() {
     uint8_t snap[LS_STATE_BYTES];
     assert(lsStateEncode(&g_a, snap, sizeof(snap)) == LS_STATE_BYTES);
     LsSpoolRec b = sp2, a = sp2;
-    a.remaining_weight = 1.0f; a.updated_at = 500;
+    a.used_weight = 1.0f; a.updated_at = 500;
     uint8_t pay[64]; size_t payl = 0;
     assert(lsPatchEncodeSpool(b, a, pay, sizeof(pay), &payl));
     uint8_t ent[128];
@@ -195,18 +195,18 @@ int main() {
     LsSpoolRec before2, after2;
     assert(lsStoreFindSpoolRec(&g_a, 2, before2) == LS_OK);
     after2 = before2;
-    after2.remaining_weight = 812.0f;
+    after2.used_weight = 812.0f;
     after2.updated_at = 300;
     uint8_t pay[64]; size_t payl = 0;
     assert(lsPatchEncodeSpool(before2, after2, pay, sizeof(pay), &payl));
-    assert(payl == 23);  // updated_at + remaining_weight
+    assert(payl == 23);  // updated_at + used_weight
     uint8_t ent[128];
     size_t en = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, 9, INV, pay, (uint16_t)payl);
     assert(lsStoreApplyEntry(&g_a, ent, en) == LS_OK);
     assert(g_a.seq == 9);
     LsSpoolRec now;
     assert(lsStoreFindSpoolRec(&g_a, 2, now) == LS_OK);
-    assert(now.remaining_weight == 812.0f && now.rev_seq == 9 && now.updated_at == 300);
+    assert(now.used_weight == 812.0f && now.rev_seq == 9 && now.updated_at == 300);
     assert(now.initial_weight == 1000.0f && strcmp(now.location, "Shelf A") == 0);
     assert(strcmp(now.ss_key, "KEY00002") == 0);
   }

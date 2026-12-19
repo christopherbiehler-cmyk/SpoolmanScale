@@ -2353,6 +2353,7 @@ enum StringID {
   STR_ARCH_TAG_RESTORE, // Archived-tag dialog: restore the spool
   STR_ARCH_TAG_NEW,     // Archived-tag dialog: create a new spool instead
   STR_TAGNEW_CREATE_FULL, // 400 active spools full, create refused
+  STR_W_INV_FOLLOW, // Inventory page: follow the spool on the scale
   STR_COUNT
 };
 

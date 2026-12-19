@@ -22,6 +22,10 @@ struct LsExportOut {
   // Optional: writes comma separated archive spool objects (no brackets).
   bool (*archive)(void* ctx, LsExportSink sink, void* sink_ctx);
   void* arch_ctx;
+  // Optional cold-data port: long fields and comments from the card.
+  void* cold_ctx;
+  bool (*cold_load)(void* ctx, uint8_t type, int slot, void* rec);
+  const char* (*comment_get)(void* ctx, uint8_t type, int slot);
 };
 
 bool lsExportWrite(const LsStore* store, const LsExportOut& out);

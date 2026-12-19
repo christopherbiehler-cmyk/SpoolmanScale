@@ -203,7 +203,7 @@ bool lsExtraSet(LsExtra* e, const char* key, const char* value) {
   if (!extraAppendPair(tmp, &used, nw)) return false;
   memset(e->data, 0, sizeof(e->data));
   memcpy(e->data, tmp, used);
-  e->len = (uint8_t)used;
+  e->len = (uint16_t)used;
   return true;
 }
 
@@ -235,19 +235,19 @@ bool lsExtraRemove(LsExtra* e, const char* key) {
   if (!removed) return false;
   memset(e->data, 0, sizeof(e->data));
   memcpy(e->data, tmp, used);
-  e->len = (uint8_t)used;
+  e->len = (uint16_t)used;
   return true;
 }
 
 void lsExtraWrite(LsW* w, const LsExtra& e) {
-  const uint8_t len = e.len > LS_EXTRA_BYTES ? (uint8_t)LS_EXTRA_BYTES : e.len;
-  lsWU8(w, len);
+  const uint16_t len = e.len > LS_EXTRA_BYTES ? (uint16_t)LS_EXTRA_BYTES : e.len;
+  lsWU16(w, len);
   lsWBytes(w, e.data, len);
 }
 
 void lsExtraRead(LsR* r, LsExtra& e) {
   lsExtraClear(&e);
-  const uint8_t len = lsRU8(r);
+  const uint16_t len = lsRU16(r);
   if (!r->ok || len > LS_EXTRA_BYTES) { r->ok = false; return; }
   lsRBytes(r, e.data, len);
   e.len = r->ok ? len : 0;
@@ -256,6 +256,20 @@ void lsExtraRead(LsR* r, LsExtra& e) {
 // ------------------------------------------------------------
 //  Tag UIDs and material defaults
 // ------------------------------------------------------------
+
+void lsUidUnpack(const uint8_t* packed, uint8_t len, char* out, size_t out_size) {
+  if (!out || out_size == 0) return;
+  out[0] = '\0';
+  if (!packed) return;
+  if (len > LS_UID_PACK_BYTES) len = LS_UID_PACK_BYTES;
+  static const char HEX[] = "0123456789ABCDEF";
+  size_t o = 0;
+  for (uint8_t i = 0; i < len && o + 2 < out_size; i++) {
+    out[o++] = HEX[(packed[i] >> 4) & 0x0F];
+    out[o++] = HEX[packed[i] & 0x0F];
+  }
+  out[o] = '\0';
+}
 
 void lsUidNormalize(const char* in, char* out, size_t out_size) {
   if (!out || out_size == 0) return;
@@ -299,6 +313,26 @@ void lsFilamentApplyDefaults(LsFilamentRec* rec) {
     if (fam) rec->density = fam->density;
   }
   if (!(rec->diameter > 0.0f)) rec->diameter = LS_DEFAULT_DIAMETER_MM;
+}
+
+float lsSpoolRemainingWeight(const LsSpoolRec& rec) {
+  if (!(rec.valid & LS_SPV_INITIAL)) return 0.0f;
+  const float used = (rec.valid & LS_SPV_USED) ? rec.used_weight : 0.0f;
+  float rem = rec.initial_weight - used;
+  if (rem < 0.0f) rem = 0.0f;
+  return rem;
+}
+
+bool lsSpoolUsedLength(const LsSpoolRec& sp, const LsFilamentRec* fil, float* used_m, float* rem_m) {
+  if (used_m) *used_m = 0.0f;
+  if (rem_m) *rem_m = 0.0f;
+  if (!fil || !(fil->density > 0.0f) || !(fil->diameter > 0.0f)) return false;
+  if (!(sp.valid & LS_SPV_INITIAL)) return false;
+  const float k = 4.0f / (fil->density * 3.14159265f * fil->diameter * fil->diameter);
+  const float used = (sp.valid & LS_SPV_USED) ? sp.used_weight : 0.0f;
+  if (used_m) *used_m = used * k;
+  if (rem_m) *rem_m = lsSpoolRemainingWeight(sp) * k;
+  return true;
 }
 
 // ------------------------------------------------------------
@@ -363,7 +397,7 @@ static void readHead(const uint8_t* in, uint32_t* id, char key[LS_KEY_CHARS + 1u
 }
 
 // ------------------------------------------------------------
-//  Vendor record
+//  Vendor record (hot: 128 B, cold: 770 B)
 // ------------------------------------------------------------
 
 LsStatus lsVendorEncode(const LsVendorRec& rec, uint8_t* out, size_t out_size) {
@@ -374,7 +408,6 @@ LsStatus lsVendorEncode(const LsVendorRec& rec, uint8_t* out, size_t out_size) {
   lsWStr(&w, rec.name, LS_VENDOR_NAME_MAX);
   lsWU32(&w, rec.valid);
   lsWF32(&w, rec.empty_spool_weight);
-  lsExtraWrite(&w, rec.extra);
   if (!w.ok) return LS_ERR_BAD_ARG;
   LsRecHead h = { LS_TYPE_VENDOR, rec.id, rec.ss_key, rec.rev_seq, rec.updated_at };
   lsWriteRecordHeader(out, h);
@@ -392,12 +425,30 @@ LsStatus lsVendorDecode(const uint8_t* in, size_t in_size, LsVendorRec& out) {
   lsRStr(&r, out.name, LS_VENDOR_NAME_MAX);
   out.valid = lsRU32(&r);
   out.empty_spool_weight = lsRF32(&r);
+  return r.ok ? LS_OK : LS_ERR_CORRUPT;
+}
+
+LsStatus lsVendorColdEncode(const LsVendorRec& rec, uint8_t* out, size_t out_size) {
+  if (!out || out_size < LS_VENDOR_COLD_BYTES) return LS_ERR_BAD_ARG;
+  memset(out, 0, LS_VENDOR_COLD_BYTES);
+  LsW w;
+  lsWInit(&w, out, LS_VENDOR_COLD_BYTES, 0);
+  lsWStr(&w, rec.external_id, LS_VENDOR_EXTID_MAX);
+  lsExtraWrite(&w, rec.extra);
+  return w.ok ? LS_OK : LS_ERR_BAD_ARG;
+}
+
+LsStatus lsVendorColdDecode(const uint8_t* in, size_t in_size, LsVendorRec& out) {
+  if (!in || in_size < LS_VENDOR_COLD_BYTES) return LS_ERR_BAD_ARG;
+  LsR r;
+  lsRInit(&r, in, LS_VENDOR_COLD_BYTES, 0);
+  lsRStr(&r, out.external_id, LS_VENDOR_EXTID_MAX);
   lsExtraRead(&r, out.extra);
   return r.ok ? LS_OK : LS_ERR_CORRUPT;
 }
 
 // ------------------------------------------------------------
-//  Filament record
+//  Filament record (hot: 256 B, cold: 966 B)
 // ------------------------------------------------------------
 
 LsStatus lsFilamentEncode(const LsFilamentRec& rec, uint8_t* out, size_t out_size) {
@@ -407,21 +458,16 @@ LsStatus lsFilamentEncode(const LsFilamentRec& rec, uint8_t* out, size_t out_siz
   lsWInit(&w, out, LS_FILAMENT_RECORD_BYTES, LS_REC_HEADER_BYTES);
   lsWStr(&w, rec.material, LS_FIL_MATERIAL_MAX);
   lsWStr(&w, rec.name, LS_FIL_NAME_MAX);
-  lsWStr(&w, rec.article_number, LS_FIL_ARTICLE_MAX);
-  lsWStr(&w, rec.external_id, LS_FIL_EXTID_MAX);
   lsWStr(&w, rec.color_hex, LS_FIL_COLOR_MAX);
-  lsWStr(&w, rec.multi_color_hexes, LS_FIL_MULTI_MAX);
   lsWStr(&w, rec.multi_color_direction, LS_FIL_DIRECTION_MAX);
-  lsWU32(&w, rec.valid);
   lsWU32(&w, rec.vendor_id);
-  lsWF32(&w, rec.price);
   lsWF32(&w, rec.density);
   lsWF32(&w, rec.diameter);
   lsWF32(&w, rec.weight);
   lsWF32(&w, rec.spool_weight);
   lsWI16(&w, rec.extruder_temp);
   lsWI16(&w, rec.bed_temp);
-  lsExtraWrite(&w, rec.extra);
+  lsWU32(&w, rec.valid);
   if (!w.ok) return LS_ERR_BAD_ARG;
   LsRecHead h = { LS_TYPE_FILAMENT, rec.id, rec.ss_key, rec.rev_seq, rec.updated_at };
   lsWriteRecordHeader(out, h);
@@ -438,26 +484,46 @@ LsStatus lsFilamentDecode(const uint8_t* in, size_t in_size, LsFilamentRec& out)
   lsRInit(&r, in, LS_FILAMENT_RECORD_BYTES, LS_REC_HEADER_BYTES);
   lsRStr(&r, out.material, LS_FIL_MATERIAL_MAX);
   lsRStr(&r, out.name, LS_FIL_NAME_MAX);
-  lsRStr(&r, out.article_number, LS_FIL_ARTICLE_MAX);
-  lsRStr(&r, out.external_id, LS_FIL_EXTID_MAX);
   lsRStr(&r, out.color_hex, LS_FIL_COLOR_MAX);
-  lsRStr(&r, out.multi_color_hexes, LS_FIL_MULTI_MAX);
   lsRStr(&r, out.multi_color_direction, LS_FIL_DIRECTION_MAX);
-  out.valid = lsRU32(&r);
   out.vendor_id = lsRU32(&r);
-  out.price = lsRF32(&r);
   out.density = lsRF32(&r);
   out.diameter = lsRF32(&r);
   out.weight = lsRF32(&r);
   out.spool_weight = lsRF32(&r);
   out.extruder_temp = lsRI16(&r);
   out.bed_temp = lsRI16(&r);
+  out.valid = lsRU32(&r);
+  return r.ok ? LS_OK : LS_ERR_CORRUPT;
+}
+
+LsStatus lsFilamentColdEncode(const LsFilamentRec& rec, uint8_t* out, size_t out_size) {
+  if (!out || out_size < LS_FILAMENT_COLD_BYTES) return LS_ERR_BAD_ARG;
+  memset(out, 0, LS_FILAMENT_COLD_BYTES);
+  LsW w;
+  lsWInit(&w, out, LS_FILAMENT_COLD_BYTES, 0);
+  lsWStr(&w, rec.article_number, LS_FIL_ARTICLE_MAX);
+  lsWStr(&w, rec.external_id, LS_FIL_EXTID_MAX);
+  lsWStr(&w, rec.multi_color_hexes, LS_FIL_MULTI_MAX);
+  lsWF32(&w, rec.price);
+  lsExtraWrite(&w, rec.extra);
+  return w.ok ? LS_OK : LS_ERR_BAD_ARG;
+}
+
+LsStatus lsFilamentColdDecode(const uint8_t* in, size_t in_size, LsFilamentRec& out) {
+  if (!in || in_size < LS_FILAMENT_COLD_BYTES) return LS_ERR_BAD_ARG;
+  LsR r;
+  lsRInit(&r, in, LS_FILAMENT_COLD_BYTES, 0);
+  lsRStr(&r, out.article_number, LS_FIL_ARTICLE_MAX);
+  lsRStr(&r, out.external_id, LS_FIL_EXTID_MAX);
+  lsRStr(&r, out.multi_color_hexes, LS_FIL_MULTI_MAX);
+  out.price = lsRF32(&r);
   lsExtraRead(&r, out.extra);
   return r.ok ? LS_OK : LS_ERR_CORRUPT;
 }
 
 // ------------------------------------------------------------
-//  Spool record
+//  Spool record (hot: 128 B, cold: 647 B)
 // ------------------------------------------------------------
 
 LsStatus lsSpoolEncode(const LsSpoolRec& rec, uint8_t* out, size_t out_size) {
@@ -465,27 +531,18 @@ LsStatus lsSpoolEncode(const LsSpoolRec& rec, uint8_t* out, size_t out_size) {
   memset(out, 0, LS_SPOOL_RECORD_BYTES);
   LsW w;
   lsWInit(&w, out, LS_SPOOL_RECORD_BYTES, LS_REC_HEADER_BYTES);
-  lsWU32(&w, rec.valid);
   lsWU32(&w, rec.filament_id);
-  lsWF32(&w, rec.remaining_weight);
+  lsWF32(&w, rec.used_weight);
   lsWF32(&w, rec.initial_weight);
   lsWF32(&w, rec.spool_weight);
   lsWU32(&w, rec.registered);
   lsWU32(&w, rec.first_used);
   lsWU32(&w, rec.last_used);
   lsWU8(&w, rec.archived ? 1 : 0);
-  const uint8_t tc = rec.tag_count > LS_MAX_TAGS_PER_SPOOL ? (uint8_t)LS_MAX_TAGS_PER_SPOOL : rec.tag_count;
-  lsWU8(&w, tc);
-  for (uint8_t i = 0; i < tc; i++) {
-    lsWU8(&w, rec.tags[i].format);
-    lsWStr(&w, rec.tags[i].uid, LS_TAG_UID_CHARS);
-  }
-  const uint8_t oc = rec.old_id_count > LS_MAX_OLD_IDS ? (uint8_t)LS_MAX_OLD_IDS : rec.old_id_count;
-  lsWU8(&w, oc);
-  for (uint8_t i = 0; i < oc; i++) lsWU32(&w, rec.old_ids[i]);
+  lsWU8(&w, 0);
+  lsWU16(&w, 0);
+  lsWU32(&w, rec.valid);
   lsWStr(&w, rec.location, LS_SPOOL_LOCATION_MAX);
-  lsWStr(&w, rec.lot_nr, LS_SPOOL_LOT_MAX);
-  lsExtraWrite(&w, rec.extra);
   if (!w.ok) return LS_ERR_BAD_ARG;
   LsRecHead h = { LS_TYPE_SPOOL, rec.id, rec.ss_key, rec.rev_seq, rec.updated_at };
   lsWriteRecordHeader(out, h);
@@ -500,32 +557,50 @@ LsStatus lsSpoolDecode(const uint8_t* in, size_t in_size, LsSpoolRec& out) {
   readHead(in, &out.id, out.ss_key, &out.rev_seq, &out.updated_at);
   LsR r;
   lsRInit(&r, in, LS_SPOOL_RECORD_BYTES, LS_REC_HEADER_BYTES);
-  out.valid = lsRU32(&r);
   out.filament_id = lsRU32(&r);
-  out.remaining_weight = lsRF32(&r);
+  out.used_weight = lsRF32(&r);
   out.initial_weight = lsRF32(&r);
   out.spool_weight = lsRF32(&r);
   out.registered = lsRU32(&r);
   out.first_used = lsRU32(&r);
   out.last_used = lsRU32(&r);
   out.archived = lsRU8(&r) ? 1 : 0;
-  out.tag_count = lsRU8(&r);
-  if (out.tag_count > LS_MAX_TAGS_PER_SPOOL) return LS_ERR_CORRUPT;
-  for (uint8_t i = 0; i < out.tag_count; i++) {
-    out.tags[i].format = lsRU8(&r);
-    lsRStr(&r, out.tags[i].uid, LS_TAG_UID_CHARS);
-  }
+  (void)lsRU8(&r);
+  (void)lsRU16(&r);
+  out.valid = lsRU32(&r);
+  lsRStr(&r, out.location, LS_SPOOL_LOCATION_MAX);
+  return r.ok ? LS_OK : LS_ERR_CORRUPT;
+}
+
+LsStatus lsSpoolColdEncode(const LsSpoolRec& rec, uint8_t* out, size_t out_size) {
+  if (!out || out_size < LS_SPOOL_COLD_BYTES) return LS_ERR_BAD_ARG;
+  memset(out, 0, LS_SPOOL_COLD_BYTES);
+  LsW w;
+  lsWInit(&w, out, LS_SPOOL_COLD_BYTES, 0);
+  lsWStr(&w, rec.lot_nr, LS_SPOOL_LOT_MAX);
+  lsWF32(&w, rec.price);
+  const uint8_t oc = rec.old_id_count > LS_MAX_OLD_IDS ? (uint8_t)LS_MAX_OLD_IDS : rec.old_id_count;
+  lsWU8(&w, oc);
+  for (uint8_t i = 0; i < oc; i++) lsWU32(&w, rec.old_ids[i]);
+  lsExtraWrite(&w, rec.extra);
+  return w.ok ? LS_OK : LS_ERR_BAD_ARG;
+}
+
+LsStatus lsSpoolColdDecode(const uint8_t* in, size_t in_size, LsSpoolRec& out) {
+  if (!in || in_size < LS_SPOOL_COLD_BYTES) return LS_ERR_BAD_ARG;
+  LsR r;
+  lsRInit(&r, in, LS_SPOOL_COLD_BYTES, 0);
+  lsRStr(&r, out.lot_nr, LS_SPOOL_LOT_MAX);
+  out.price = lsRF32(&r);
   out.old_id_count = lsRU8(&r);
   if (out.old_id_count > LS_MAX_OLD_IDS) return LS_ERR_CORRUPT;
   for (uint8_t i = 0; i < out.old_id_count; i++) out.old_ids[i] = lsRU32(&r);
-  lsRStr(&r, out.location, LS_SPOOL_LOCATION_MAX);
-  lsRStr(&r, out.lot_nr, LS_SPOOL_LOT_MAX);
   lsExtraRead(&r, out.extra);
   return r.ok ? LS_OK : LS_ERR_CORRUPT;
 }
 
 // ------------------------------------------------------------
-//  Field definition record
+//  Field definition record (hot: 128 B)
 // ------------------------------------------------------------
 
 LsStatus lsFieldDefEncode(const LsFieldDef& rec, uint8_t* out, size_t out_size) {
@@ -535,9 +610,13 @@ LsStatus lsFieldDefEncode(const LsFieldDef& rec, uint8_t* out, size_t out_size) 
   lsWInit(&w, out, LS_FIELD_DEF_RECORD_BYTES, LS_REC_HEADER_BYTES);
   lsWU8(&w, rec.target);
   lsWU8(&w, rec.field_type);
+  lsWU8(&w, rec.multi_choice ? 1 : 0);
+  lsWU8(&w, rec.entity_type ? rec.entity_type : rec.target);
+  lsWI16(&w, rec.order);
   lsWStr(&w, rec.key, LS_FIELDDEF_KEY_MAX);
   lsWStr(&w, rec.name, LS_FIELDDEF_NAME_MAX);
   lsWStr(&w, rec.default_value, LS_FIELDDEF_DEFAULT_MAX);
+  lsWStr(&w, rec.unit, LS_FIELDDEF_UNIT_MAX);
   if (!w.ok) return LS_ERR_BAD_ARG;
   LsRecHead h = { LS_TYPE_FIELD_DEF, rec.id, "", rec.rev_seq, rec.updated_at };
   lsWriteRecordHeader(out, h);
@@ -549,18 +628,19 @@ LsStatus lsFieldDefDecode(const uint8_t* in, size_t in_size, LsFieldDef& out) {
   const LsStatus st = lsCheckHeader(in, in_size, LS_TYPE_FIELD_DEF, LS_FIELD_DEF_RECORD_BYTES);
   if (st != LS_OK) return st;
   memset(&out, 0, sizeof(out));
-  uint32_t rev = 0, upd = 0;
   out.id = lsGetU32(in + LS_REC_OFF_ID);
-  rev = lsGetU32(in + LS_REC_OFF_REV);
-  upd = lsGetU32(in + LS_REC_OFF_UPDATED);
-  out.rev_seq = rev;
-  out.updated_at = upd;
+  out.rev_seq = lsGetU32(in + LS_REC_OFF_REV);
+  out.updated_at = lsGetU32(in + LS_REC_OFF_UPDATED);
   LsR r;
   lsRInit(&r, in, LS_FIELD_DEF_RECORD_BYTES, LS_REC_HEADER_BYTES);
   out.target = lsRU8(&r);
   out.field_type = lsRU8(&r);
+  out.multi_choice = lsRU8(&r) ? 1 : 0;
+  out.entity_type = lsRU8(&r);
+  out.order = lsRI16(&r);
   lsRStr(&r, out.key, LS_FIELDDEF_KEY_MAX);
   lsRStr(&r, out.name, LS_FIELDDEF_NAME_MAX);
   lsRStr(&r, out.default_value, LS_FIELDDEF_DEFAULT_MAX);
+  lsRStr(&r, out.unit, LS_FIELDDEF_UNIT_MAX);
   return r.ok ? LS_OK : LS_ERR_CORRUPT;
 }

@@ -48,7 +48,7 @@ static int commitApply(void* ctx, const uint8_t* entry, size_t len) {
 }
 
 static LsCatalogIo g_cio = { nullptr, nullptr, 0 };
-static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio, nullptr, nullptr, nullptr, nullptr };
+static LsSpoolmanCtx g_ctx = { &g_st, &g_arch, commitApply, &g_st, g_cio, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 static uint8_t* g_cat = nullptr;
 static uint32_t g_cat_size = 0;
 
@@ -78,8 +78,8 @@ static void seed(void) {
     s.id = (uint32_t)(12 + n);
     snprintf(s.ss_key, sizeof(s.ss_key), "KEY%05u", (unsigned)s.id);
     s.filament_id = 3;
-    s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
-    s.remaining_weight = 1000.0f - 100.0f * n; s.initial_weight = 1000.0f; s.spool_weight = 196.0f;
+    s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+    s.used_weight = 100.0f * n; s.initial_weight = 1000.0f; s.spool_weight = 196.0f;
     snprintf(s.location, sizeof(s.location), "%s", n == 0 ? "Shelf A" : "Shelf B");
     s.archived = (n == 2) ? 1 : 0;
     if (lsStoreAddSpool(&g_st, s) != LS_OK) exit(2);
@@ -245,6 +245,7 @@ def main() -> int:
                         str(root / "src/services/local_store.cpp"),
                         str(root / "src/services/local_store_state.cpp"),
                         str(root / "src/services/local_spoolman.cpp"),
+                    str(root / "src/services/local_spoolman_body.cpp"),
                         str(root / "src/services/local_spoolman_json.cpp"),
                         str(root / "src/services/local_catalog.cpp"),
                         str(root / "src/services/material_family.cpp"),

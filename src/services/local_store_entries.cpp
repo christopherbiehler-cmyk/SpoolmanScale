@@ -127,19 +127,6 @@ static void patchF32IfDiff(LsPatchW* p, uint8_t fid, float a, float b) {
 
 static bool fdiff(float a, float b) { return memcmp(&a, &b, sizeof(float)) != 0; }
 
-static bool extraDiff(const LsExtra& a, const LsExtra& b) {
-  return a.len != b.len || memcmp(a.data, b.data, a.len) != 0;
-}
-
-static void patchExtraIfDiff(LsPatchW* p, const LsExtra& a, const LsExtra& b) {
-  if (!extraDiff(a, b)) return;
-  uint8_t blob[1 + LS_EXTRA_BYTES];
-  const uint8_t n = b.len > LS_EXTRA_BYTES ? (uint8_t)LS_EXTRA_BYTES : b.len;
-  blob[0] = n;
-  memcpy(blob + 1, b.data, n);
-  patchRaw(p, LS_FID_EXTRA, blob, (uint16_t)(1 + n));
-}
-
 static bool patchEnd(LsPatchW* p, size_t* out_len) {
   if (!p->ok) return false;
   lsPutU16(p->out + 5, p->count);
@@ -156,7 +143,6 @@ bool lsPatchEncodeVendor(const LsVendorRec& before, const LsVendorRec& after,
   patchU32IfDiff(&p, LS_FID_VALID, before.valid, after.valid);
   if (fdiff(before.empty_spool_weight, after.empty_spool_weight))
     patchF32(&p, LS_FID_EMPTY_SPOOL_WEIGHT, after.empty_spool_weight);
-  patchExtraIfDiff(&p, before.extra, after.extra);
   return patchEnd(&p, out_len);
 }
 
@@ -167,67 +153,17 @@ bool lsPatchEncodeFilament(const LsFilamentRec& before, const LsFilamentRec& aft
   patchU32IfDiff(&p, LS_FID_UPDATED_AT, before.updated_at, after.updated_at);
   patchStrIfDiff(&p, LS_FID_MATERIAL, before.material, after.material);
   patchStrIfDiff(&p, LS_FID_NAME, before.name, after.name);
-  patchStrIfDiff(&p, LS_FID_ARTICLE_NUMBER, before.article_number, after.article_number);
-  patchStrIfDiff(&p, LS_FID_EXTERNAL_ID, before.external_id, after.external_id);
   patchStrIfDiff(&p, LS_FID_COLOR_HEX, before.color_hex, after.color_hex);
-  patchStrIfDiff(&p, LS_FID_MULTI_COLOR_HEXES, before.multi_color_hexes, after.multi_color_hexes);
   patchStrIfDiff(&p, LS_FID_MULTI_COLOR_DIRECTION, before.multi_color_direction, after.multi_color_direction);
   patchU32IfDiff(&p, LS_FID_VALID, before.valid, after.valid);
   patchU32IfDiff(&p, LS_FID_VENDOR_ID, before.vendor_id, after.vendor_id);
-  patchF32IfDiff(&p, LS_FID_PRICE, before.price, after.price);
   patchF32IfDiff(&p, LS_FID_DENSITY, before.density, after.density);
   patchF32IfDiff(&p, LS_FID_DIAMETER, before.diameter, after.diameter);
   patchF32IfDiff(&p, LS_FID_WEIGHT, before.weight, after.weight);
   patchF32IfDiff(&p, LS_FID_FIL_SPOOL_WEIGHT, before.spool_weight, after.spool_weight);
   if (before.extruder_temp != after.extruder_temp) patchI16(&p, LS_FID_EXTRUDER_TEMP, after.extruder_temp);
   if (before.bed_temp != after.bed_temp) patchI16(&p, LS_FID_BED_TEMP, after.bed_temp);
-  patchExtraIfDiff(&p, before.extra, after.extra);
   return patchEnd(&p, out_len);
-}
-
-static bool tagsDiffer(const LsSpoolRec& a, const LsSpoolRec& b) {
-  if (a.tag_count != b.tag_count) return true;
-  const uint8_t n = a.tag_count > LS_MAX_TAGS_PER_SPOOL ? (uint8_t)LS_MAX_TAGS_PER_SPOOL : a.tag_count;
-  for (uint8_t i = 0; i < n; i++) {
-    if (a.tags[i].format != b.tags[i].format) return true;
-    if (strcmp(a.tags[i].uid, b.tags[i].uid) != 0) return true;
-  }
-  return false;
-}
-
-static void patchTags(LsPatchW* p, const LsSpoolRec& b) {
-  uint8_t blob[1 + LS_MAX_TAGS_PER_SPOOL * (2 + LS_TAG_UID_CHARS)];
-  const uint8_t n = b.tag_count > LS_MAX_TAGS_PER_SPOOL ? (uint8_t)LS_MAX_TAGS_PER_SPOOL : b.tag_count;
-  size_t pos = 0;
-  blob[pos++] = n;
-  for (uint8_t i = 0; i < n; i++) {
-    blob[pos++] = b.tags[i].format;
-    const size_t ul = strlen(b.tags[i].uid);
-    const uint8_t ul8 = ul > 255 ? 255 : (uint8_t)ul;
-    blob[pos++] = ul8;
-    memcpy(blob + pos, b.tags[i].uid, ul8);
-    pos += ul8;
-  }
-  patchRaw(p, LS_FID_TAGS, blob, (uint16_t)pos);
-}
-
-static bool oldIdsDiffer(const LsSpoolRec& a, const LsSpoolRec& b) {
-  if (a.old_id_count != b.old_id_count) return true;
-  const uint8_t n = a.old_id_count > LS_MAX_OLD_IDS ? (uint8_t)LS_MAX_OLD_IDS : a.old_id_count;
-  for (uint8_t i = 0; i < n; i++) if (a.old_ids[i] != b.old_ids[i]) return true;
-  return false;
-}
-
-static void patchOldIds(LsPatchW* p, const LsSpoolRec& b) {
-  uint8_t blob[1 + LS_MAX_OLD_IDS * 4];
-  const uint8_t n = b.old_id_count > LS_MAX_OLD_IDS ? (uint8_t)LS_MAX_OLD_IDS : b.old_id_count;
-  size_t pos = 0;
-  blob[pos++] = n;
-  for (uint8_t i = 0; i < n; i++) {
-    lsPutU32(blob + pos, b.old_ids[i]);
-    pos += 4;
-  }
-  patchRaw(p, LS_FID_OLD_IDS, blob, (uint16_t)pos);
 }
 
 bool lsPatchEncodeSpool(const LsSpoolRec& before, const LsSpoolRec& after,
@@ -237,7 +173,7 @@ bool lsPatchEncodeSpool(const LsSpoolRec& before, const LsSpoolRec& after,
   patchU32IfDiff(&p, LS_FID_UPDATED_AT, before.updated_at, after.updated_at);
   patchU32IfDiff(&p, LS_FID_VALID, before.valid, after.valid);
   patchU32IfDiff(&p, LS_FID_FILAMENT_ID, before.filament_id, after.filament_id);
-  patchF32IfDiff(&p, LS_FID_REMAINING_WEIGHT, before.remaining_weight, after.remaining_weight);
+  patchF32IfDiff(&p, LS_FID_USED_WEIGHT, before.used_weight, after.used_weight);
   patchF32IfDiff(&p, LS_FID_INITIAL_WEIGHT, before.initial_weight, after.initial_weight);
   patchF32IfDiff(&p, LS_FID_SPOOL_WEIGHT, before.spool_weight, after.spool_weight);
   patchU32IfDiff(&p, LS_FID_REGISTERED, before.registered, after.registered);
@@ -245,11 +181,7 @@ bool lsPatchEncodeSpool(const LsSpoolRec& before, const LsSpoolRec& after,
   patchU32IfDiff(&p, LS_FID_LAST_USED, before.last_used, after.last_used);
   const uint8_t a0 = before.archived ? 1 : 0, a1 = after.archived ? 1 : 0;
   if (a0 != a1) patchU8(&p, LS_FID_ARCHIVED, a1);
-  if (tagsDiffer(before, after)) patchTags(&p, after);
-  if (oldIdsDiffer(before, after)) patchOldIds(&p, after);
   patchStrIfDiff(&p, LS_FID_LOCATION, before.location, after.location);
-  patchStrIfDiff(&p, LS_FID_LOT_NR, before.lot_nr, after.lot_nr);
-  patchExtraIfDiff(&p, before.extra, after.extra);
   return patchEnd(&p, out_len);
 }
 

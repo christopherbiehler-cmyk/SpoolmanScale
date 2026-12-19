@@ -75,9 +75,9 @@ static LsSpoolRec makeSpool(uint32_t id, const char* key, float weight) {
   strcpy(s.ss_key, key);
   s.rev_seq = 1;
   s.updated_at = 100;
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
   s.filament_id = 3;
-  s.remaining_weight = weight;
+  s.used_weight = weight;
   s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f;
   strcpy(s.location, "Shelf A");
@@ -186,7 +186,7 @@ static void scenarioJournal(uint32_t* t) {
         if (did) {
           LsSpoolRec got;
           assert(lsStoreGetSpool(&g_st2, slot, got) == LS_OK);
-          assert(got.remaining_weight == 900.0f + (float)i);
+          assert(got.used_weight == 900.0f + (float)i);
         }
       }
       assert(g_st2.seq == completed);
@@ -211,13 +211,13 @@ static void buildStateBaseline(uint32_t* t) {
   assert(lsStoreApplyEntry(&g_st, ent, en) == LS_OK);
   LsSpoolRec before, after;
   assert(lsStoreFindSpoolRec(&g_st, 1, before) == LS_OK);
-  after = before; after.remaining_weight = 812.0f; after.updated_at = 200;
+  after = before; after.used_weight = 812.0f; after.updated_at = 200;
   size_t plen = 0;
   assert(lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen));
   en = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, 2, g_id, pay, (uint16_t)plen);
   { const LsStatus jst = lsStorageJournalAppend(&g_dev, ent, en); if (!g_sim.dead) assert(jst == LS_OK); }
   assert(lsStoreApplyEntry(&g_st, ent, en) == LS_OK);
-  before = after; after.remaining_weight = 700.0f; after.updated_at = 300;
+  before = after; after.used_weight = 700.0f; after.updated_at = 300;
   assert(lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen));
   en = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, 3, g_id, pay, (uint16_t)plen);
   { const LsStatus jst = lsStorageJournalAppend(&g_dev, ent, en); if (!g_sim.dead) assert(jst == LS_OK); }
@@ -248,7 +248,7 @@ static void scenarioState(uint32_t* t) {
       assert(bootFresh(g_id, &tt));  // never LS-06, never a torn record
       LsSpoolRec got;
       assert(lsStoreFindSpoolRec(&g_st2, 1, got) == LS_OK);
-      assert(got.remaining_weight == 700.0f && got.rev_seq == 3);
+      assert(got.used_weight == 700.0f && got.rev_seq == 3);
       assert(g_st2.seq == 3);
       // A stand that claims to be the new one must carry the full CRC seq.
       for (int s = 0; s < 2; s++) {
@@ -324,7 +324,7 @@ static void buildImportBaseline(uint32_t* t) {
   assert(lsStoreApplyEntry(&g_st, ent, en) == LS_OK);
   LsSpoolRec before, after;
   assert(lsStoreFindSpoolRec(&g_st, 1, before) == LS_OK);
-  after = before; after.remaining_weight = 812.0f; after.updated_at = 200;
+  after = before; after.used_weight = 812.0f; after.updated_at = 200;
   size_t plen = 0;
   assert(lsPatchEncodeSpool(before, after, pay, sizeof(pay), &plen));
   en = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, 2, g_id, pay, (uint16_t)plen);
@@ -373,12 +373,12 @@ static void scenarioImport(uint32_t* t) {
         assert(lsStoreFindSpoolById(&g_st2, 1) < 0);
         LsSpoolRec got;
         assert(lsStoreFindSpoolRec(&g_st2, 5, got) == LS_OK);
-        assert(got.remaining_weight == 1000.0f);
+        assert(got.used_weight == 1000.0f);
       } else {
         // The old stand is still intact, nothing torn
         LsSpoolRec got;
         assert(lsStoreFindSpoolRec(&g_st2, 1, got) == LS_OK);
-        assert(got.remaining_weight == 812.0f && g_st2.seq >= 2);
+        assert(got.used_weight == 812.0f && g_st2.seq >= 2);
       }
     }
   }
@@ -406,6 +406,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store.cpp"),
                     str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/local_storage.cpp"),
+                    str(root / "src/services/local_storage_archive.cpp"),
                     str(root / "src/services/material_family.cpp"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)

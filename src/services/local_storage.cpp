@@ -12,6 +12,24 @@
 static void archiveIndexHeader(uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES], uint32_t count);
 static bool archiveHeaderValid(const uint8_t* h, uint32_t* count);
 
+struct LsImportStageFile {
+  const char* temp;
+  const char* active;
+  uint32_t size;
+};
+
+static const LsImportStageFile IMPORT_STAGE_FILES[] = {
+  { LS_PATH_ARCHIVE_NEW, LS_PATH_ARCHIVE, LS_ARCHIVE_FILE_BYTES },
+  { LS_PATH_ARCHIVE_INDEX_NEW, LS_PATH_ARCHIVE_INDEX, LS_ARCHIVE_INDEX_FILE_BYTES },
+  { LS_PATH_COMMENTS_NEW, LS_PATH_COMMENTS, LS_COMMENTS_FILE_BYTES },
+  { LS_PATH_FILAMENT_COMMENTS_NEW, LS_PATH_FILAMENT_COMMENTS, LS_FILAMENT_COMMENTS_FILE_BYTES },
+  { LS_PATH_VENDOR_COMMENTS_NEW, LS_PATH_VENDOR_COMMENTS, LS_VENDOR_COMMENTS_FILE_BYTES },
+  { LS_PATH_VENDOR_COLD_NEW, LS_PATH_VENDOR_COLD, LS_VENDOR_COLD_FILE_BYTES },
+  { LS_PATH_FILAMENT_COLD_NEW, LS_PATH_FILAMENT_COLD, LS_FILAMENT_COLD_FILE_BYTES },
+  { LS_PATH_SPOOL_COLD_NEW, LS_PATH_SPOOL_COLD, LS_SPOOL_COLD_FILE_BYTES },
+};
+
+
 
 static const char README_TEXT[] =
   "SpoolmanScale local inventory files.\n"
@@ -32,6 +50,7 @@ void lsPathExportSlot(uint32_t slot, char* out, size_t n) {
 void lsPathHistoryFile(uint32_t file, char* out, size_t n) {
   snprintf(out, n, "/spoolmanscale/inventory/history_%04u.bin", (unsigned)file);
 }
+
 
 bool lsStorageCardHasInventory(const LsIo* io) {
   if (!io || !io->file_exists) return false;
@@ -121,9 +140,11 @@ static void journalScan(LsStorage* dev) {
       LsEntryView v;
       size_t consumed = 0;
       if (lsEntryDecode(dev->load_buf + pos, LS_FLASH_SECTOR_BYTES - pos, v, &consumed) != LS_OK) break;
-      if (v.seq > j->last_seq) j->last_seq = v.seq;
-      if (dev->card_id[0] && strncmp(v.inventory_id, dev->card_id, LS_INV_ID_CHARS) != 0)
+      if (dev->card_id[0] && strncmp(v.inventory_id, dev->card_id, LS_INV_ID_CHARS) != 0) {
         dev->foreign_journal = 1;
+      } else if (v.seq > j->last_seq) {
+        j->last_seq = v.seq;
+      }
       pos += (uint32_t)consumed;
     }
     if (latest < 0 || hs > latest_hseq) { latest = (int)s; latest_hseq = hs; latest_end = pos; }
@@ -161,6 +182,7 @@ static bool sectorReleasable(LsStorage* dev, uint32_t sector) {
     LsEntryView v;
     size_t consumed = 0;
     if (lsEntryDecode(dev->load_buf + pos, LS_FLASH_SECTOR_BYTES - pos, v, &consumed) != LS_OK) break;
+    if (dev->card_id[0] && strncmp(v.inventory_id, dev->card_id, LS_INV_ID_CHARS) != 0) return false;
     if (v.seq > dev->j.released_seq) return false;
     pos += (uint32_t)consumed;
   }
@@ -272,8 +294,11 @@ static void loadStartSlot(LsStorage* dev, uint8_t slot) {
 }
 
 static void loadStateFail(LsStorage* dev) {
-  dev->slot_hdr_ok[dev->load_slot] = 0;
-  const uint8_t other = (uint8_t)(dev->load_slot ^ 1u);
+  const uint8_t failed = dev->load_slot;
+  dev->slot_hdr_ok[failed] = 0;
+  dev->slot_valid[failed] = 0;
+  dev->load_fail[failed] = 1;
+  const uint8_t other = (uint8_t)(failed ^ 1u);
   if (!dev->load_fallback && dev->slot_hdr_ok[other]) {
     dev->load_fallback = 1;
     loadStartSlot(dev, other);
@@ -374,7 +399,7 @@ static void loadArchiveStep(LsStorage* dev) {
     uint32_t n = 0;
     for (; n < LS_MAX_ARCHIVE_SPOOLS; n++) {
       const LsArchiveIndexEntry& e = dev->archive->entries[n];
-      if ((e.spool_id == 0 && e.ss_key[0] == '\0') || !lsArchiveIndexEntryValid(&e)) break;
+      if (e.spool_id == 0 || !lsArchiveIndexEntryValid(&e)) break;
     }
     count = n;
     uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
@@ -425,6 +450,28 @@ static void loadStep(LsStorage* dev) {
 
 bool lsStorageLoading(const LsStorage* dev) { return dev && dev->loading != 0; }
 
+// Finishes an interrupted staged-file commit: when the active file is missing
+// but its *.new (or *.old) sibling exists, restore it before the load starts.
+// Active files present are never replaced here; stale *.new files are cleaned
+// by the next import stage prepare.
+static void recoverImportStage(const LsIo* io) {
+  if (!io || !io->file_exists || !io->file_rename) return;
+  for (size_t i = 0; i < sizeof(IMPORT_STAGE_FILES) / sizeof(IMPORT_STAGE_FILES[0]); i++) {
+    const LsImportStageFile& f = IMPORT_STAGE_FILES[i];
+    if (io->file_exists(io->ctx, f.active)) continue;
+    const bool have_new = io->file_exists(io->ctx, f.temp);
+    char bak[80];
+    snprintf(bak, sizeof(bak), "%s.old", f.active);
+    const bool have_old = io->file_exists(io->ctx, bak);
+    if (have_new) {
+      (void)io->file_rename(io->ctx, f.temp, f.active);
+      if (have_old && io->file_remove) (void)io->file_remove(io->ctx, bak);
+    } else if (have_old) {
+      (void)io->file_rename(io->ctx, bak, f.active);
+    }
+  }
+}
+
 LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
                        const LsBootCfg& cfg, LsStorage* dev) {
   if (!io || !store || !archive || !dev) return LS_ERR_BAD_ARG;
@@ -442,6 +489,7 @@ LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
     return LS_ERR_NO_CARD;
   }
   dev->has_inventory = lsStorageCardHasInventory(io) ? 1 : 0;
+  if (dev->has_inventory) recoverImportStage(io);
   if (!dev->has_inventory) {
     // A card without an inventory has no id to compare the journal against,
     // so a leftover journal is not flagged here as LS-08; the setup (P3)
@@ -453,6 +501,7 @@ LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
   }
   // Read the head of both stands first: format version and inventory id.
   int best_hdr = -1;
+  bool any_newer = false;
   for (uint8_t slot = 0; slot < 2; slot++) {
     char path[64];
     lsPathState(slot, path, sizeof(path));
@@ -461,10 +510,7 @@ LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
     if (!io->file_read(io->ctx, path, 0, hdr, sizeof(hdr))) continue;
     if (lsGetU32(hdr + LS_ST_OFF_MAGIC) != LS_STATE_MAGIC) continue;
     const uint8_t ver = hdr[LS_ST_OFF_VERSION];
-    if (ver > LS_FORMAT_VERSION) {
-      dev->boot_status = LS_ERR_FORMAT_NEWER;  // LS-12: card not written
-      return LS_ERR_FORMAT_NEWER;
-    }
+    if (ver > LS_FORMAT_VERSION) { any_newer = true; continue; }
     if (ver != LS_FORMAT_VERSION) continue;
     dev->slot_hdr_ok[slot] = 1;
     dev->slot_seq[slot] = lsGetU32(hdr + LS_ST_OFF_SEQ);
@@ -473,12 +519,20 @@ LsStatus lsStorageBoot(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
     if (best_hdr < 0 || dev->slot_seq[slot] > dev->slot_seq[best_hdr]) best_hdr = slot;
   }
   if (best_hdr < 0) {
+    if (any_newer) {
+      dev->boot_status = LS_ERR_FORMAT_NEWER;  // LS-12: card not written
+      return LS_ERR_FORMAT_NEWER;
+    }
     dev->boot_status = LS_ERR_NO_STAND;  // LS-06: neither A nor B valid
     return LS_ERR_NO_STAND;
   }
   memcpy(dev->card_id, dev->slot_id[best_hdr], sizeof(dev->card_id));
   readInfoHint(dev);
   journalScan(dev);
+  if (dev->foreign_journal) {
+    dev->boot_status = LS_ERR_FOREIGN;  // LS-08: buffer belongs to another inventory
+    return LS_ERR_FOREIGN;
+  }
   const char* want = cfg.expected_inventory_id;
   if (!want || !want[0] || strncmp(want, dev->card_id, LS_INV_ID_CHARS) != 0) {
     dev->boot_status = LS_ERR_FOREIGN;  // LS-07: card carries another inventory
@@ -525,12 +579,61 @@ static bool beginStateWrite(LsStorage* dev, bool import_mode) {
   return true;
 }
 
+static void removeImportStage(LsStorage* dev) {
+  if (!dev || !dev->io || !dev->io->file_remove) return;
+  for (size_t i = 0; i < sizeof(IMPORT_STAGE_FILES) / sizeof(IMPORT_STAGE_FILES[0]); i++) {
+    const char* path = IMPORT_STAGE_FILES[i].temp;
+    if (dev->io->file_exists && dev->io->file_exists(dev->io->ctx, path))
+      (void)dev->io->file_remove(dev->io->ctx, path);
+  }
+}
+
+static void commitImportStage(LsStorage* dev) {
+  if (!dev || !dev->io || !dev->io->file_rename) return;
+  for (size_t i = 0; i < sizeof(IMPORT_STAGE_FILES) / sizeof(IMPORT_STAGE_FILES[0]); i++) {
+    const LsImportStageFile& f = IMPORT_STAGE_FILES[i];
+    if (dev->io->file_exists && !dev->io->file_exists(dev->io->ctx, f.temp)) continue;
+    (void)dev->io->file_rename(dev->io->ctx, f.temp, f.active);
+  }
+}
+
+LsStatus lsStorageImportStagePrepare(LsStorage* dev) {
+  if (!dev || !dev->io || !dev->io->file_create || !dev->io->file_remove ||
+      !dev->io->file_exists)
+    return LS_ERR_BAD_ARG;
+  removeImportStage(dev);
+  dev->import_archive = 0;
+  for (size_t i = 0; i < sizeof(IMPORT_STAGE_FILES) / sizeof(IMPORT_STAGE_FILES[0]); i++) {
+    const LsImportStageFile& f = IMPORT_STAGE_FILES[i];
+    if (!dev->io->file_create(dev->io->ctx, f.temp, f.size)) {
+      removeImportStage(dev);
+      return LS_ERR_IO;
+    }
+  }
+  dev->import_archive = 1;
+  return LS_OK;
+}
+
+void lsStorageImportStageAbort(LsStorage* dev) {
+  if (!dev) return;
+  removeImportStage(dev);
+  dev->import_archive = 0;
+  if (dev->archive && dev->io) (void)lsStorageArchiveReload(dev);
+}
+
 static void writeFail(LsStorage* dev) {
   dev->slot_valid[dev->wr_slot] = 0;
   dev->slot_seq[dev->wr_slot] = 0;
   dev->wr_failures++;
   if (dev->wr_failures >= LS_STATE_WRITE_RETRIES) dev->card_failed = 1;
   dev->wr_phase = LS_WR_IDLE;
+  dev->wr_retry_ms = dev->now_ms + 5000u;  // LS-04: never count instant retries
+  if (dev->import_store) dev->abandoned_import = dev->import_store;
+  if (dev->wr_import && dev->import_archive) {
+    removeImportStage(dev);
+    if (dev->archive && dev->io) (void)lsStorageArchiveReload(dev);
+  }
+  dev->import_archive = 0;
   dev->wr_import = 0;
   dev->import_store = nullptr;
   dev->dirty_since_ms = LS_DIRTY_UNSET;
@@ -542,6 +645,8 @@ static void writeSucceed(LsStorage* dev) {
   if (dev->wr_seq > dev->last_stand_seq) dev->last_stand_seq = dev->wr_seq;
   lsStorageJournalRelease(dev, dev->wr_base);
   if (dev->wr_import && dev->import_store) {
+    if (dev->import_archive) commitImportStage(dev);
+    dev->import_archive = 0;
     dev->store = dev->import_store;
     dev->import_store = nullptr;
     memcpy(dev->card_id, dev->store->inventory_id, LS_INV_ID_CHARS);
@@ -549,6 +654,8 @@ static void writeSucceed(LsStorage* dev) {
   }
   dev->wr_import = 0;
   dev->wr_phase = LS_WR_IDLE;
+  dev->wr_failures = 0;
+  dev->wr_retry_ms = 0;
   dev->dirty_since_ms = LS_DIRTY_UNSET;
   dev->force_write = 0;
   (void)lsStorageWriteInfo(dev);
@@ -645,12 +752,14 @@ void lsStorageStep(LsStorage* dev, bool calm, uint32_t now_ms, bool busy) {
   dev->now_ms = now_ms;
   if (dev->loading) { loadStep(dev); return; }
   if (dev->boot_status != LS_OK) return;
+  if (dev->wr_failures && (int32_t)(dev->wr_retry_ms - now_ms) > 0) return;
   if (dev->wr_phase != LS_WR_IDLE) {
-    // A tag on the reader or a load on the scale interrupts the write; so
-    // does a moment that is not calm until the 5 minute deadline (C-11).
-    if (busy && !dev->wr_import) return;
+    // A tag on the reader or a load on the scale pauses the write, but the
+    // 5 minute deadline still finishes it (W3): a spool left on the scale
+    // must not fill the journal forever.
     const uint32_t age = dev->dirty_since_ms == LS_DIRTY_UNSET ? 0 : now_ms - dev->dirty_since_ms;
     if (!dev->wr_import && !calm && age < LS_STAND_MAX_AGE_MS) return;
+    if (busy && !dev->wr_import && age < LS_STAND_MAX_AGE_MS) return;
     // Keep the next journal sector ready while a stand is being written:
     // changes continue to arrive during the write. One erase takes a whole
     // pass; the 4 KB piece goes in the next pass, never both together.
@@ -670,9 +779,10 @@ void lsStorageStep(LsStorage* dev, bool calm, uint32_t now_ms, bool busy) {
   if (!dirty) { dev->dirty_since_ms = LS_DIRTY_UNSET; return; }
   if (dev->dirty_since_ms == LS_DIRTY_UNSET) dev->dirty_since_ms = now_ms;
   const uint32_t age = now_ms - dev->dirty_since_ms;
-  // Never start a stand write while a tag or load holds it paused: that would
-  // leave wr_phase non-idle forever (deep sleep waits for it).
-  if (!busy && (calm || age >= LS_STAND_MAX_AGE_MS)) (void)beginStateWrite(dev, false);
+  // Calm starts at once; after the 5 minute deadline a load on the scale no
+  // longer blocks it (W3), otherwise leaving a spool on the scale fills the
+  // journal with no stand ever written.
+  if (calm || age >= LS_STAND_MAX_AGE_MS) (void)beginStateWrite(dev, false);
 }
 
 // ------------------------------------------------------------
@@ -689,10 +799,26 @@ static LsStatus ensureCardFile(const LsIo* io, const char* path, uint32_t size) 
   return LS_OK;
 }
 
+static bool journalHasEntries(const LsIo* io, uint8_t* buf) {
+  if (!io || !io->flash_read || !buf) return false;
+  for (uint32_t s = 0; s < LS_FLASH_SECTORS; s++) {
+    if (!io->flash_read(io->ctx, s * LS_FLASH_SECTOR_BYTES, buf, LS_FLASH_SECTOR_BYTES)) continue;
+    uint32_t pos = LS_FLASH_SECTOR_HEADER_BYTES;
+    while (pos + LS_ENTRY_OVERHEAD <= LS_FLASH_SECTOR_BYTES) {
+      LsEntryView v;
+      size_t consumed = 0;
+      if (lsEntryDecode(buf + pos, LS_FLASH_SECTOR_BYTES - pos, v, &consumed) != LS_OK) break;
+      return true;
+    }
+  }
+  return false;
+}
+
 LsStatus lsStorageSetup(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
                         uint64_t random_bits, LsStorage* dev) {
   if (!io || !store || !archive || !dev) return LS_ERR_BAD_ARG;
   if (!io->card_present) return LS_ERR_NO_CARD;
+  if (journalHasEntries(io, dev->load_buf)) return LS_ERR_FOREIGN;  // LS-08: unsaved entries stay
   memset(dev, 0, sizeof(*dev));
   dev->io = io;
   dev->store = store;
@@ -713,6 +839,11 @@ LsStatus lsStorageSetup(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
     { LS_PATH_ARCHIVE, LS_ARCHIVE_FILE_BYTES },
     { LS_PATH_ARCHIVE_INDEX, LS_ARCHIVE_INDEX_FILE_BYTES },
     { LS_PATH_COMMENTS, LS_COMMENTS_FILE_BYTES },
+    { LS_PATH_FILAMENT_COMMENTS, LS_FILAMENT_COMMENTS_FILE_BYTES },
+    { LS_PATH_VENDOR_COMMENTS, LS_VENDOR_COMMENTS_FILE_BYTES },
+    { LS_PATH_VENDOR_COLD, LS_VENDOR_COLD_FILE_BYTES },
+    { LS_PATH_FILAMENT_COLD, LS_FILAMENT_COLD_FILE_BYTES },
+    { LS_PATH_SPOOL_COLD, LS_SPOOL_COLD_FILE_BYTES },
     { LS_PATH_HISTORY_1, LS_HISTORY_FILE_BYTES },
     { LS_PATH_CATALOG_A, LS_CATALOG_FILE_BYTES },
     { LS_PATH_CATALOG_B, LS_CATALOG_FILE_BYTES },
@@ -758,11 +889,22 @@ LsStatus lsStorageSetup(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
   lsPathState(1, spth, sizeof(spth));
   if (!io->file_write(io->ctx, spth, 0, zero, sizeof(zero))) return LS_ERR_CARD_BAD;
   if (lsStorageArchiveReset(dev) != LS_OK) return LS_ERR_CARD_BAD;
-  memset(dev->load_buf, 0, LS_MAX_COMMENT_BYTES);
-  for (uint32_t slot = 0; slot < LS_MAX_ACTIVE_SPOOLS; slot++) {
-    if (!io->file_write(io->ctx, LS_PATH_COMMENTS, slot * LS_MAX_COMMENT_BYTES,
-                        dev->load_buf, LS_MAX_COMMENT_BYTES))
-      return LS_ERR_CARD_BAD;
+  memset(dev->load_buf, 0, LS_STATE_PIECE_BYTES);
+  static const struct { const char* path; uint32_t bytes; } clear_files[] = {
+    { LS_PATH_COMMENTS, LS_COMMENTS_FILE_BYTES },
+    { LS_PATH_FILAMENT_COMMENTS, LS_FILAMENT_COMMENTS_FILE_BYTES },
+    { LS_PATH_VENDOR_COMMENTS, LS_VENDOR_COMMENTS_FILE_BYTES },
+    { LS_PATH_VENDOR_COLD, LS_VENDOR_COLD_FILE_BYTES },
+    { LS_PATH_FILAMENT_COLD, LS_FILAMENT_COLD_FILE_BYTES },
+    { LS_PATH_SPOOL_COLD, LS_SPOOL_COLD_FILE_BYTES },
+  };
+  for (size_t fi = 0; fi < sizeof(clear_files) / sizeof(clear_files[0]); fi++) {
+    for (uint32_t off = 0; off < clear_files[fi].bytes; off += LS_STATE_PIECE_BYTES) {
+      uint32_t n = clear_files[fi].bytes - off;
+      if (n > LS_STATE_PIECE_BYTES) n = LS_STATE_PIECE_BYTES;
+      if (!io->file_write(io->ctx, clear_files[fi].path, off, dev->load_buf, n))
+        return LS_ERR_CARD_BAD;
+    }
   }
   // File 1 stays and is cleared in full; rolled-over files 2..999 of the
   // previous inventory are removed so loadHistoryFindLatest() starts at 1.
@@ -785,30 +927,6 @@ LsStatus lsStorageSetup(const LsIo* io, LsStore* store, LsArchiveIndex* archive,
   return LS_OK;
 }
 
-LsStatus lsStorageCommentWrite(LsStorage* dev, uint32_t slot, const char* text) {
-  if (!dev || !dev->io || slot >= LS_MAX_ACTIVE_SPOOLS || !text) return LS_ERR_BAD_ARG;
-  if (!lsCommentValid(text)) return LS_ERR_COMMENT;
-  memset(dev->load_buf, 0, LS_MAX_COMMENT_BYTES);
-  const size_t n = strlen(text);
-  if (n > LS_MAX_COMMENT_BYTES) return LS_ERR_COMMENT;
-  memcpy(dev->load_buf, text, n);
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_COMMENTS, slot * LS_MAX_COMMENT_BYTES,
-                           dev->load_buf, LS_MAX_COMMENT_BYTES))
-    return LS_ERR_IO;
-  return LS_OK;
-}
-
-LsStatus lsStorageCommentRead(LsStorage* dev, uint32_t slot, char* out, size_t out_size) {
-  if (!dev || !dev->io || slot >= LS_MAX_ACTIVE_SPOOLS || !out || out_size == 0) return LS_ERR_BAD_ARG;
-  out[0] = '\0';
-  if (!dev->io->file_read(dev->io->ctx, LS_PATH_COMMENTS, slot * LS_MAX_COMMENT_BYTES,
-                          dev->load_buf, LS_MAX_COMMENT_BYTES))
-    return LS_ERR_IO;
-  memcpy(out, dev->load_buf, out_size - 1 < LS_MAX_COMMENT_BYTES ? out_size - 1 : LS_MAX_COMMENT_BYTES);
-  out[out_size - 1 < LS_MAX_COMMENT_BYTES ? out_size - 1 : LS_MAX_COMMENT_BYTES] = '\0';
-  return LS_OK;
-}
-
 static void archiveHeaderCopy(uint8_t* h, uint32_t count) {
   memset(h, 0, 16);
   lsPutU32(h, LS_ARCHIVE_INDEX_MAGIC); h[4] = LS_FORMAT_VERSION;
@@ -824,148 +942,6 @@ static bool archiveHeaderValid(const uint8_t* h, uint32_t* count) {
   if (lsGetU32(h) != LS_ARCHIVE_INDEX_MAGIC || h[4] != LS_FORMAT_VERSION ||
       lsGetU32(h + 12) != lsCrc32(h, 12)) return false;
   *count = lsGetU32(h + 8); return true;
-}
-
-// Shared by the single add and the batch add: validate, encode, write the
-// record into archive.bin and update the in-memory index. Does not touch the
-// index file.
-static LsStatus archiveAddRecord(LsStorage* dev, const LsSpoolRec& spool,
-                                 const LsFilamentRec& fil, const LsVendorRec& ven) {
-  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
-  LsArchiveIndex* a = dev->archive;
-  if (a->count >= LS_MAX_ARCHIVE_SPOOLS) return LS_ERR_ARCHIVE_FULL;  // LS-18
-  if (lsArchiveFindByNumber(a, spool.id) >= 0 || lsArchiveKeyTaken(a, spool.ss_key))
-    return LS_ERR_DUPLICATE;
-  uint8_t rec[LS_ARCHIVE_RECORD_BYTES];
-  if (lsArchiveRecordEncode(spool, fil, ven, rec, sizeof(rec)) != LS_ARCHIVE_RECORD_BYTES)
-    return LS_ERR_BAD_ARG;
-  const uint32_t slot = a->count;
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE, slot * LS_ARCHIVE_RECORD_BYTES,
-                           rec, LS_ARCHIVE_RECORD_BYTES))
-    return LS_ERR_IO;
-  const LsStatus st = lsArchiveIndexAdd(a, spool);
-  if (st != LS_OK) return st;
-  return LS_OK;
-}
-
-LsStatus lsStorageArchiveAdd(LsStorage* dev, const LsSpoolRec& spool,
-                             const LsFilamentRec& fil, const LsVendorRec& ven) {
-  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
-  LsArchiveIndex* a = dev->archive;
-  if (a->count >= LS_MAX_ARCHIVE_SPOOLS) return LS_ERR_ARCHIVE_FULL;  // LS-18
-  if (lsArchiveFindByNumber(a, spool.id) >= 0 || lsArchiveKeyTaken(a, spool.ss_key))
-    return LS_ERR_DUPLICATE;
-  uint8_t rec[LS_ARCHIVE_RECORD_BYTES];
-  if (lsArchiveRecordEncode(spool, fil, ven, rec, sizeof(rec)) != LS_ARCHIVE_RECORD_BYTES)
-    return LS_ERR_BAD_ARG;
-  const uint32_t slot = a->count;
-  // Record first, then the index entry, then the header (count) as commit
-  // point. A cut before the header leaves the old count and ignores the new
-  // entry; the archive file slot is reused by the next add.
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE, slot * LS_ARCHIVE_RECORD_BYTES,
-                           rec, LS_ARCHIVE_RECORD_BYTES))
-    return LS_ERR_IO;
-  const LsStatus st = lsArchiveIndexAdd(a, spool);
-  if (st != LS_OK) return st;
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX,
-                           LS_ARCHIVE_INDEX_HEADER_BYTES + slot * LS_ARCHIVE_INDEX_BYTES,
-                           (const uint8_t*)&a->entries[slot], LS_ARCHIVE_INDEX_BYTES)) {
-    a->count = slot;
-    return LS_ERR_IO;
-  }
-  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
-  archiveIndexHeader(hdr, a->count);
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr))) {
-    a->count = slot;
-    memset(&a->entries[slot], 0, sizeof(a->entries[slot]));
-    return LS_ERR_IO;
-  }
-  return LS_OK;
-}
-
-LsStatus lsStorageArchiveBatchAdd(LsStorage* dev, const LsSpoolRec& spool,
-                                  const LsFilamentRec& fil, const LsVendorRec& ven) {
-  return archiveAddRecord(dev, spool, fil, ven);
-}
-
-LsStatus lsStorageArchiveBatchCommit(LsStorage* dev) {
-  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
-  LsArchiveIndex* a = dev->archive;
-  // Entries are contiguous in memory and on disk (asserted in local_store.h):
-  // one write, then the header as the commit point.
-  if (a->count > 0 &&
-      !dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX,
-                           LS_ARCHIVE_INDEX_HEADER_BYTES,
-                           (const uint8_t*)a->entries,
-                           a->count * LS_ARCHIVE_INDEX_BYTES))
-    return LS_ERR_IO;
-  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
-  archiveIndexHeader(hdr, a->count);
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr)))
-    return LS_ERR_IO;
-  return LS_OK;
-}
-
-LsStatus lsStorageArchiveRead(const LsStorage* dev, uint32_t slot, LsSpoolRec& spool,
-                              LsFilamentRec& fil, LsVendorRec& ven) {
-  if (!dev || !dev->io || slot >= LS_MAX_ARCHIVE_SPOOLS) return LS_ERR_BAD_ARG;
-  uint8_t rec[LS_ARCHIVE_RECORD_BYTES];
-  if (!dev->io->file_read(dev->io->ctx, LS_PATH_ARCHIVE, slot * LS_ARCHIVE_RECORD_BYTES,
-                          rec, LS_ARCHIVE_RECORD_BYTES))
-    return LS_ERR_IO;
-  return lsArchiveRecordDecode(rec, sizeof(rec), spool, fil, ven);
-}
-
-LsStatus lsStorageArchiveReset(LsStorage* dev) {
-  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
-  lsArchiveInit(dev->archive);
-  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
-  archiveIndexHeader(hdr, 0);
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr)))
-    return LS_ERR_IO;
-  // Clear the old entries too: otherwise a later torn header could recover
-  // entries of a previous inventory.
-  memset(dev->load_buf, 0, LS_STATE_PIECE_BYTES);
-  const uint32_t payload = LS_MAX_ARCHIVE_SPOOLS * LS_ARCHIVE_INDEX_BYTES;
-  for (uint32_t off = 0; off < payload; off += LS_STATE_PIECE_BYTES) {
-    uint32_t len = payload - off;
-    if (len > LS_STATE_PIECE_BYTES) len = LS_STATE_PIECE_BYTES;
-    if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, LS_ARCHIVE_INDEX_HEADER_BYTES + off,
-                             dev->load_buf, len)) return LS_ERR_IO;
-  }
-  return LS_OK;
-}
-
-LsStatus lsStorageArchiveRemove(LsStorage* dev, uint32_t slot) {
-  if (!dev || !dev->io || !dev->archive) return LS_ERR_BAD_ARG;
-  LsArchiveIndex* a = dev->archive;
-  if (slot >= a->count) return LS_ERR_BAD_ARG;
-  const uint32_t last = a->count - 1;
-  if (slot != last) {
-    // Swap with the last entry: record, then index slot, then the header
-    // count as commit point. A cut after the record or index write leaves the
-    // old count with a torn/duplicate entry; reconcile repairs it on boot
-    // using the entry CRC (or the newer active spool / deletion mark).
-    uint8_t rec[LS_ARCHIVE_RECORD_BYTES];
-    if (!dev->io->file_read(dev->io->ctx, LS_PATH_ARCHIVE, last * LS_ARCHIVE_RECORD_BYTES,
-                            rec, LS_ARCHIVE_RECORD_BYTES))
-      return LS_ERR_IO;
-    if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE, slot * LS_ARCHIVE_RECORD_BYTES,
-                             rec, LS_ARCHIVE_RECORD_BYTES))
-      return LS_ERR_IO;
-    if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX,
-                             LS_ARCHIVE_INDEX_HEADER_BYTES + slot * LS_ARCHIVE_INDEX_BYTES,
-                             (const uint8_t*)&a->entries[last], LS_ARCHIVE_INDEX_BYTES))
-      return LS_ERR_IO;
-    a->entries[slot] = a->entries[last];
-  }
-  a->count = last;
-  memset(&a->entries[last], 0, sizeof(a->entries[last]));
-  uint8_t hdr[LS_ARCHIVE_INDEX_HEADER_BYTES];
-  archiveIndexHeader(hdr, a->count);
-  if (!dev->io->file_write(dev->io->ctx, LS_PATH_ARCHIVE_INDEX, 0, hdr, sizeof(hdr)))
-    return LS_ERR_IO;
-  return LS_OK;
 }
 
 bool lsStorageHistoryAppend(LsStorage* dev, const LsHistoryEvent& e) {

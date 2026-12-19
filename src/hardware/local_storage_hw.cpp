@@ -1,4 +1,5 @@
 #include "hardware/local_storage_hw.h"
+#include "hardware/local_export_hw.h"
 #include <Arduino.h>
 #include <SD.h>
 #include <WiFi.h>
@@ -33,6 +34,7 @@ static LsStore* s_store = nullptr;
 static LsArchiveIndex* s_arch = nullptr;
 static LsStorage* s_dev = nullptr;
 static SemaphoreHandle_t s_lock = nullptr;
+static volatile uint32_t s_store_readers = 0;
 static volatile bool s_inited = false;
 static volatile uint8_t s_pending = 0;  // 0 none, 1 setup, 2 state write
 static volatile bool s_test_calm = false;
@@ -47,12 +49,14 @@ static volatile bool s_web_seen = false;
 static volatile uint32_t s_scan_pause_until_ms = 0;
 #define LS_LOAD_ON_PAD_G 50.0f
 #define LS_SCAN_PAUSE_MS 1000u
+#define LS_HTTP_PATCH_MAX 6144u
 
 static bool localHardBusy() {
   const bool load = scale_ready && fabsf(scale_weight_g) >= LS_LOAD_ON_PAD_G;
   return tag_present || load;
 }
 static bool s_logged_card_fail = false;
+static char* s_patch_buf = nullptr;
 static volatile bool s_arch_req = false;
 static uint32_t s_arch_id = 0;
 static uint8_t s_arch_op = 0;  // 1 archive, 2 restore, 3 delete archived
@@ -161,12 +165,37 @@ static bool hwFileWrite(void* ctx, const char* path, uint32_t off, const uint8_t
   if (s_test_fail_write) return false;
   File* f = hwFile(path);
   if (!f) return false;
-  return f->seek(off) && f->write(buf, len) == (int)len;
+  const bool ok = f->seek(off) && f->write(buf, len) == (int)len;
+  // W2: flush and close every bundle so the next read sees the card and a
+  // sleep or restart never leaves an open dirty handle behind.
+  if (ok) f->flush();
+  hwFileClose();
+  return ok;
 }
 static bool hwFileRemove(void* ctx, const char* path) {
   (void)ctx;
   if (s_cache_open && strcmp(s_cache_path, path) == 0) hwFileClose();
   return SD.remove(path);
+}
+static bool hwFileRename(void* ctx, const char* from, const char* to) {
+  (void)ctx;
+  if (s_cache_open && (strcmp(s_cache_path, from) == 0 || strcmp(s_cache_path, to) == 0)) hwFileClose();
+  if (!SD.exists(from)) return false;
+  if (!SD.exists(to)) return SD.rename(from, to);
+  // FatFs refuses to rename over an existing name. Keep the active file as
+  // *.old until the staged file replaced it, so a power cut between the two
+  // renames never loses both; lsStorageBoot promotes *.new or restores *.old
+  // when an active file is missing.
+  char bak[80];
+  snprintf(bak, sizeof(bak), "%s.old", to);
+  if (SD.exists(bak) && !SD.remove(bak)) return false;
+  if (SD.exists(to) && !SD.rename(to, bak)) return false;
+  if (!SD.rename(from, to)) {
+    if (SD.exists(bak)) (void)SD.rename(bak, to);
+    return false;
+  }
+  if (SD.exists(bak)) (void)SD.remove(bak);
+  return true;
 }
 LsIo* localStorageIo() { return &s_io; }
 static bool initIo() {
@@ -184,6 +213,7 @@ static bool initIo() {
   s_io.file_read = hwFileRead;
   s_io.file_write = hwFileWrite;
   s_io.file_remove = hwFileRemove;
+  s_io.file_rename = hwFileRename;
   s_io.card_present = sd_available;
   return true;
 }
@@ -202,31 +232,27 @@ static bool allocStorage() {
   memset(s_store, 0, sizeof(LsStore));
   memset(s_arch, 0, sizeof(LsArchiveIndex));
   memset(s_dev, 0, sizeof(LsStorage));
+  if (!s_patch_buf) {
+    s_patch_buf = (char*)heap_caps_malloc(2u * LS_HTTP_PATCH_MAX, MALLOC_CAP_SPIRAM);
+    if (!s_patch_buf) return false;
+  }
   return true;
 }
-static void readCardInventoryId(char* out, size_t n) {
-  out[0] = '\0';
-  uint32_t best_seq = 0;
-  bool have = false;
-  // The newest valid stand names the card's inventory (the same rule
-  // lsStorageBoot uses), not simply the first slot.
-  for (uint8_t slot = 0; slot < 2; slot++) {
-    char pth[64];
-    lsPathState(slot, pth, sizeof(pth));
-    uint8_t hdr[LS_ST_DATA];
-    if (!s_io.file_exists(s_io.ctx, pth)) continue;
-    if (!s_io.file_read(s_io.ctx, pth, 0, hdr, sizeof(hdr))) continue;
-    if (lsGetU32(hdr + LS_ST_OFF_MAGIC) != LS_STATE_MAGIC) continue;
-    if (hdr[LS_ST_OFF_VERSION] != LS_FORMAT_VERSION) continue;
-    const uint32_t seq = lsGetU32(hdr + LS_ST_OFF_SEQ);
-    if (!have || seq > best_seq) {
-      have = true;
-      best_seq = seq;
-      memcpy(out, hdr + LS_ST_OFF_INV, LS_INV_ID_CHARS);
-      out[LS_INV_ID_CHARS] = '\0';
-    }
+
+static LsCardProbeInfo probeCard(const char* expected) {
+  LsCardProbeInfo pr = {};
+  for (int attempt = 0; attempt < 3; attempt++) {
+    pr = lsStorageProbeCard(&s_io, expected);
+    if (pr.state != LS_CARD_UNREADABLE) break;
+    delay(25);
   }
-  (void)n;
+  return pr;
+}
+
+static void cardErrorState(int boot) {
+  s_last_boot = boot;
+  s_act_state = LS_ACT_ERROR;
+  s_inited = false;
 }
 static uint32_t readCardCount() {
   uint8_t buf[LS_INFO_FILE_BYTES];
@@ -238,8 +264,6 @@ static uint32_t readCardCount() {
   return (uint32_t)strtoul(p + 9, nullptr, 10);
 }
 
-static uint8_t* s_exp_buf = nullptr;
-static uint32_t s_export_tried_ms = 0;
 static uint32_t s_stand_seen_seq = 0;
 static LsStore* s_import_old = nullptr;
 #define HIST_Q_MAX 8u
@@ -249,77 +273,6 @@ static uint8_t s_hist_count = 0;
 static uint8_t s_cur_source = LS_SOURCE_WEB;
 static void histDrain();
 static bool s_load_was = false;
-struct ExpFileSink {
-  File* f;
-  uint32_t written;
-  bool ok;
-};
-static bool expFileSink(void* ctx, const char* data, size_t len) {
-  ExpFileSink* s = (ExpFileSink*)ctx;
-  if (!s->ok || !s->f) return false;
-  if (s->written + len > (uint32_t)LS_EXPORT_SLOT_BYTES) { s->ok = false; return false; }
-  if (s->f->write((const uint8_t*)data, len) != len) { s->ok = false; return false; }
-  s->written += (uint32_t)len;
-  return true;
-}
-static bool exportSlotNow() {
-  if (!s_inited || !s_dev || !s_lock) return false;
-  if (!s_exp_buf) s_exp_buf = (uint8_t*)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM);
-  if (!s_exp_buf) return false;
-  const uint8_t last = prefsGetUChar("ls_export_slot", 0);
-  const uint32_t slot = (last >= 1 && last < LS_EXPORT_SLOTS) ? last + 1u : 1u;
-  char path[64];
-  lsPathExportSlot(slot, path, sizeof(path));
-  File f = SD.open(path, "r+");
-  if (!f) { logSDf("Export: slot %u could not be opened", (unsigned)slot); return false; }
-  ExpFileSink sink = { &f, 0, true };
-  xSemaphoreTake(s_lock, portMAX_DELAY);
-  const LsStore* st = s_dev->store;
-  const uint32_t seq = st ? st->seq : 0;
-  const time_t nowt = time(nullptr);
-  const uint32_t stamp = nowt > 1000000000 ? (uint32_t)nowt : 0;
-  LsExportOut eo = { stamp, (char*)s_exp_buf, 4096, expFileSink, &sink, localExportHistory, nullptr, lsArchiveExportJson, s_dev };
-  const bool ok = st && lsExportWrite(st, eo);
-  xSemaphoreGive(s_lock);
-  memset(s_exp_buf, ' ', 4096);
-  while (sink.ok && sink.written < (uint32_t)LS_EXPORT_SLOT_BYTES) {
-    uint32_t n = (uint32_t)LS_EXPORT_SLOT_BYTES - sink.written;
-    if (n > 4096) n = 4096;
-    if (f.write(s_exp_buf, n) != n) { sink.ok = false; break; }
-    sink.written += n;
-  }
-  f.close();
-  if (!ok || !sink.ok) { logSDf("Export: slot %u failed after %u bytes", (unsigned)slot, (unsigned)sink.written); return false; }
-  prefsPutUChar("ls_export_slot", (uint8_t)slot);
-  prefsPutUInt("ls_export_seq", seq);
-  if (stamp) prefsPutUInt("ls_export_time", stamp);
-  logSDf("Export: slot %u, %u bytes, seq %u", (unsigned)slot, (unsigned)sink.written, (unsigned)seq);
-  return true;
-}
-static void maybeDailyExport(bool calm) {
-  if (!calm || !s_inited || !s_dev || !s_lock) return;
-  if ((uint32_t)(millis() - s_export_tried_ms) < 60000u && s_export_tried_ms != 0) return;
-  xSemaphoreTake(s_lock, portMAX_DELAY);
-  const uint32_t seq = s_dev->store ? s_dev->store->seq : 0;
-  const bool busy = s_dev->loading || s_dev->wr_phase != LS_WR_IDLE || s_dev->import_store != nullptr;
-  xSemaphoreGive(s_lock);
-  if (busy) return;
-  const uint32_t last_seq = prefsGetUInt("ls_export_seq", 0);
-  if (seq <= last_seq) return;
-  const uint8_t last_slot = prefsGetUChar("ls_export_slot", 0);
-  bool due = last_slot == 0;
-  if (!due) {
-    const time_t nowt = time(nullptr);
-    const uint32_t last_time = prefsGetUInt("ls_export_time", 0);
-    if (nowt > 1000000000 && last_time > 0)
-      due = ((uint32_t)nowt - last_time) >= 86400u;
-    else
-      due = millis() >= 86400000u;   // 24 h runtime without NTP
-  }
-  if (!due) return;
-  s_export_tried_ms = millis() ? millis() : 1;
-  if (!exportSlotNow()) s_export_tried_ms = millis() ? millis() : 1;
-}
 bool localStorageTestFailWrite(uint8_t mode) {
   s_test_fail_write = (mode == 1);
   s_test_fail_journal = (mode == 2);
@@ -340,9 +293,20 @@ bool localStorageTestCorruptStands() {
   logSD("LS E LS-06 stands corrupted by test route");
   return lsArchiveTestCorruptStands(s_dev);
 }
+static void importArchiveAbort() {
+  if (!s_dev) return;
+  lsStorageImportStageAbort(s_dev);
+}
+
+static bool importArchivePrepare() {
+  if (!s_dev || !s_io.file_rename) return false;
+  return lsStorageImportStagePrepare(s_dev) == LS_OK;
+}
+
 static LsStatus finishImport(const LsStatus st, LsStore* ns, char* err, size_t err_size) {
   if (st == LS_OK && !lsStorageImportBegin(s_dev, ns)) {
     heap_caps_free(ns);
+    importArchiveAbort();
     localInventoryUnlock();
     if (err && err_size) snprintf(err, err_size, "busy");
     return LS_ERR_BUSY;
@@ -350,6 +314,8 @@ static LsStatus finishImport(const LsStatus st, LsStore* ns, char* err, size_t e
   if (st == LS_OK) {
     s_import_old = s_dev->store;
     logSD("Import: validated, writing new stand");
+  } else {
+    importArchiveAbort();
   }
   localInventoryUnlock();
   return st;
@@ -357,7 +323,7 @@ static LsStatus finishImport(const LsStatus st, LsStore* ns, char* err, size_t e
 
 static bool importBusy(char* err, size_t err_size) {
   if (!s_dev->loading && s_dev->wr_phase == LS_WR_IDLE && !s_dev->import_store &&
-      !s_dev->card_failed) return false;
+      !s_dev->card_failed && s_store_readers == 0) return false;
   if (err && err_size) snprintf(err, err_size, "busy");
   return true;
 }
@@ -367,6 +333,11 @@ LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_
   if (!s_inited || !s_dev || !s_lock) return LS_ERR_BAD_ARG;
   localInventoryLock();
   if (importBusy(err, err_size)) { localInventoryUnlock(); return LS_ERR_BUSY; }
+  if (!importArchivePrepare()) {
+    localInventoryUnlock();
+    if (err && err_size) snprintf(err, err_size, "archive tmp");
+    return LS_ERR_CARD_BAD;
+  }
   LsStore* ns = nullptr;
   LsImportIn in = { json, len, s_dev, err, err_size };
   const LsStatus st = localImportFromJson(in, &ns);
@@ -388,8 +359,14 @@ LsStatus localInventoryImportFile(const char* path, char* err, size_t err_size) 
   if (!s_inited || !s_dev || !s_lock || !path) return LS_ERR_BAD_ARG;
   localInventoryLock();
   if (importBusy(err, err_size)) { localInventoryUnlock(); return LS_ERR_BUSY; }
+  if (!importArchivePrepare()) {
+    localInventoryUnlock();
+    if (err && err_size) snprintf(err, err_size, "archive tmp");
+    return LS_ERR_CARD_BAD;
+  }
   File f = SD.open(path, FILE_READ);
   if (!f) {
+    importArchiveAbort();
     localInventoryUnlock();
     if (err && err_size) snprintf(err, err_size, "open");
     return LS_ERR_IO;
@@ -399,24 +376,6 @@ LsStatus localInventoryImportFile(const char* path, char* err, size_t err_size) 
   const LsStatus st = localImportFromStream(in, s_dev, err, err_size, &ns);
   f.close();
   return finishImport(st, ns, err, err_size);
-}
-void localInventoryPrepareOta() {
-  if (!s_inited || !s_dev || !s_lock) return;
-  (void)exportSlotNow();
-  xSemaphoreTake(s_lock, portMAX_DELAY);
-  if (s_dev) s_dev->force_write = 1;
-  xSemaphoreGive(s_lock);
-  const uint32_t start = millis();
-  for (int i = 0; i < 4000 && s_inited && s_dev && millis() - start < 15000; i++) {
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    const bool done = !s_dev->loading && s_dev->wr_phase == LS_WR_IDLE &&
-                      s_dev->store && s_dev->store->seq <= s_dev->last_stand_seq;
-    if (!done) lsStorageStep(s_dev, true, (uint32_t)millis());
-    xSemaphoreGive(s_lock);
-    if (done) break;
-    delay(1);
-  }
-  logSD("Local inventory: fresh stand and export slot before OTA");
 }
 static LocalStorageState mapBootStatus(LsStatus st) {
   if (st == LS_OK) return LS_ACT_DONE;
@@ -432,7 +391,9 @@ static LocalStorageState bootOwned(const char* id) {
   if (st == LS_ERR_NO_CARD) logSD("LS E LS-02 card missing at start");
   else if (st == LS_ERR_CARD_BAD) logSD("LS E LS-03 card not readable");
   else if (st == LS_ERR_NO_STAND) logSD("LS E LS-06 no valid stand");
+  else if (st == LS_ERR_FOREIGN) logSD("LS E LS-08 foreign journal preserved");
   else if (st == LS_ERR_FORMAT_NEWER) logSD("LS E LS-12 firmware too old");
+  else if (st == LS_ERR_FORMAT_OLD) logSD("LS E older format");
   return mapBootStatus(st);
 }
 static void runActivate() {
@@ -441,29 +402,31 @@ static void runActivate() {
   if (!allocStorage() || !initIo()) { s_act_state = LS_ACT_ERROR; s_last_boot = (int)LS_ERR_BAD_ARG; return; }
   if (esp_reset_reason() == ESP_RST_BROWNOUT) logSD("LS W reset_reason=brownout");
   s_card_id[0] = '\0';
-  if (lsStorageCardHasInventory(&s_io)) {
-    readCardInventoryId(s_card_id, sizeof(s_card_id));
-    // A marker (info.json / state file) without a valid stand is not an
-    // inventory to ask about (an interrupted setup leaves that behind). Fall
-    // through and create a fresh one instead of offering "0 spools".
-    if (!s_card_id[0]) {
-      logSD("LS: card marker without a valid stand, creating a new inventory");
-    } else {
-      const String kept = prefsGetString(LS_NVS_INV_ID, "");
-      if (kept.length() == LS_INV_ID_CHARS && kept == s_card_id) {
-        s_act_state = bootOwned(s_card_id);
-        return;
-      }
-      s_found_count = readCardCount();
-      s_act_state = LS_ACT_FOUND;
-      return;
-    }
+  const String kept = prefsGetString(LS_NVS_INV_ID, "");
+  char expected[LS_INV_ID_CHARS + 1u] = "";
+  if (kept.length() == LS_INV_ID_CHARS) snprintf(expected, sizeof(expected), "%s", kept.c_str());
+  LsCardProbeInfo pr = probeCard(expected);
+  if (pr.state == LS_CARD_UNREADABLE) { logSD("LS E LS-03 card not readable"); cardErrorState(LS_ERR_CARD_BAD); return; }
+  if (pr.state == LS_CARD_NEWER) { logSD("LS E LS-12 firmware too old"); cardErrorState(LS_ERR_FORMAT_NEWER); return; }
+  if (pr.state == LS_CARD_OLDER) { logSD("LS E older format"); cardErrorState(LS_ERR_FORMAT_OLD); return; }
+  if (pr.state == LS_CARD_BROKEN) { logSD("LS E LS-06 marker without valid stand"); cardErrorState(LS_ERR_NO_STAND); return; }
+  if (pr.state == LS_CARD_OWN) { s_act_state = bootOwned(pr.inventory_id); return; }
+  if (pr.state == LS_CARD_FOREIGN) {
+    snprintf(s_card_id, sizeof(s_card_id), "%s", pr.inventory_id);
+    s_found_count = readCardCount();
+    s_act_state = LS_ACT_FOUND;
+    return;
   }
   const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
   LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
   if (st == LS_OK && !lsStorageJournalPrepare(s_dev)) st = LS_ERR_CARD_BAD;
   s_last_boot = (int)st;
-  if (st != LS_OK) { s_inited = false; s_act_state = mapBootStatus(st); return; }
+  if (st != LS_OK) {
+    if (st == LS_ERR_FOREIGN) logSD("LS E LS-08 foreign journal preserved");
+    else if (st == LS_ERR_NO_CARD) logSD("LS E LS-02 card missing at start");
+    else logSD("LS E storage setup failed");
+    s_inited = false; s_act_state = LS_ACT_ERROR; return;
+  }
   s_inited = true;
   localCatalogResetScan();
   prefsPutString(LS_NVS_INV_ID, s_store->inventory_id);
@@ -474,20 +437,24 @@ static bool doSetup() {
   if (!allocStorage()) return false;
   if (!initIo()) return false;
   if (esp_reset_reason() == ESP_RST_BROWNOUT) { logSD("LS W reset_reason=brownout"); }
-  LsStatus st;
+  LsStatus st = LS_OK;
   bool fresh = false;
-  char id[LS_INV_ID_CHARS + 1u] = "";
-  if (s_io.card_present && lsStorageCardHasInventory(&s_io)) {
-    readCardInventoryId(id, sizeof(id));
-  }
-  if (s_io.card_present && lsStorageCardHasInventory(&s_io) && id[0]) {
-    LsBootCfg cfg = { id, (uint32_t)millis() };
+  const String kept = prefsGetString(LS_NVS_INV_ID, "");
+  char expected[LS_INV_ID_CHARS + 1u] = "";
+  if (kept.length() == LS_INV_ID_CHARS) snprintf(expected, sizeof(expected), "%s", kept.c_str());
+  LsCardProbeInfo pr = probeCard(expected);
+  if (pr.state == LS_CARD_OWN) {
+    LsBootCfg cfg = { pr.inventory_id, (uint32_t)millis() };
     st = lsStorageBoot(&s_io, s_store, s_arch, cfg, s_dev);
-  } else {
+  } else if (pr.state == LS_CARD_NONE) {
     const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
     st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
     fresh = true;
-  }
+  } else if (pr.state == LS_CARD_UNREADABLE) st = LS_ERR_CARD_BAD;
+  else if (pr.state == LS_CARD_NEWER) st = LS_ERR_FORMAT_NEWER;
+  else if (pr.state == LS_CARD_OLDER) st = LS_ERR_FORMAT_OLD;
+  else if (pr.state == LS_CARD_FOREIGN) st = LS_ERR_FOREIGN;
+  else st = LS_ERR_NO_STAND;
   // A boot has not loaded the stand yet (released_seq is still 0), so only a
   // fresh setup starts the journal here; the idle loop prepares after load.
   if (st == LS_OK && fresh && !lsStorageJournalPrepare(s_dev)) st = LS_ERR_CARD_BAD;
@@ -497,6 +464,10 @@ static bool doSetup() {
 }
 bool localStorageReady() { return s_inited; }
 void localStorageFileClose() { hwFileClose(); }
+bool localStorageWipeJournal() {
+  if (!sd_available || !initIo()) return false;
+  return lsStorageJournalWipe(&s_io);
+}
 bool localStorageLoading() { return s_inited && s_dev && s_dev->loading; }
 LocalStorageState localStorageState() { return s_act_state; }
 uint32_t localStorageFoundCount() { return s_found_count; }
@@ -510,6 +481,7 @@ void localStorageAdopt(bool yes) { s_act_req = yes ? 2 : 3; }
 void localStorageForgetId() { prefsRemoveKey(LS_NVS_INV_ID); }
 void localStorageTick() {
   localCatalogTick();
+  localStorageOtaPrepTick();
   if (s_arch_req) {
     if (s_arch_op == 4) {
       s_arch_status = (s_dev && lsStorageArchiveRead(s_dev, s_arch_id, *s_arch_rd_sp, *s_arch_rd_fil, *s_arch_rd_ven) == LS_OK) ? 200 : 500;
@@ -551,6 +523,7 @@ void localStorageTick() {
     s_scan_pause_until_ms = 0;
     if (allocStorage() && initIo()) {
       const uint64_t bits = ((uint64_t)esp_random() << 32) | (uint64_t)esp_random();
+      (void)lsStorageJournalWipe(&s_io);  // explicit test "new inventory"
       LsStatus st = lsStorageSetup(&s_io, s_store, s_arch, bits, s_dev);
       if (st == LS_OK && !lsStorageJournalPrepare(s_dev)) st = LS_ERR_CARD_BAD;
       s_inited = (st == LS_OK);
@@ -591,12 +564,35 @@ void localStorageTick() {
   if (web_seen) calm = false;
   xSemaphoreTake(s_lock, portMAX_DELAY);
   lsStorageStep(s_dev, calm, now, hard_busy || web_seen);
+  static bool s_fb_logged = false;
+  if (!s_dev->loading && s_dev->boot_status == LS_OK && s_dev->load_fallback && !s_fb_logged) {
+    s_fb_logged = true;
+    logSD("LS W stand fallback to other slot");
+  }
   const bool done = s_dev->wr_phase == LS_WR_IDLE && !s_dev->loading;
+  const bool load_failed = !s_dev->loading && s_dev->boot_status != LS_OK;
+  const int load_boot = (int)s_dev->boot_status;
+  const uint8_t load_fb = s_dev->load_fallback;
+  const uint8_t fail0 = s_dev->load_fail[0], fail1 = s_dev->load_fail[1];
+  if (s_dev->abandoned_import) {
+    heap_caps_free(s_dev->abandoned_import);
+    s_dev->abandoned_import = nullptr;
+  }
+  if (load_failed && s_inited) {
+    s_inited = false;
+    s_last_boot = load_boot;
+    s_act_state = LS_ACT_ERROR;
+  }
   if (s_dev->card_failed && !s_logged_card_fail) {
     s_logged_card_fail = true;
     logSD("LS E LS-04 card writes failed");
   }
   xSemaphoreGive(s_lock);
+  if (load_failed) {
+    if (load_fb) logSD("LS W stand fallback to other slot");
+    logSDf("LS E LS-06 stand load failed A=%u B=%u", (unsigned)fail0, (unsigned)fail1);
+    return;
+  }
   if (done && s_test_calm) s_test_calm = false;
   if (done && s_dev && s_dev->last_stand_seq != s_stand_seen_seq &&
       s_dev->store && s_dev->store->seq <= s_dev->last_stand_seq) {
@@ -604,10 +600,12 @@ void localStorageTick() {
     const time_t tnow = time(nullptr);
     if (tnow > 1000000000) prefsPutUInt("ls_stand_ts", (uint32_t)tnow);
   }
-  if (s_import_old && s_dev && s_dev->store != s_import_old && s_dev->wr_phase == LS_WR_IDLE) {
+  if (s_import_old && s_dev && s_dev->store != s_import_old && s_dev->wr_phase == LS_WR_IDLE &&
+      s_store_readers == 0) {
     prefsPutString(LS_NVS_INV_ID, s_dev->store->inventory_id);
-    heap_caps_free(s_import_old);
-    s_import_old = nullptr;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_dev->store != s_import_old) { heap_caps_free(s_import_old); s_import_old = nullptr; }
+    xSemaphoreGive(s_lock);
     logSD("Import: new stand active");
   }
   if (s_dev && s_dev->loading) s_load_was = true;
@@ -618,7 +616,7 @@ void localStorageTick() {
     if (changed) { s_dev->force_write = 1; logSD("Archive: duplicate after power cut resolved"); }
     xSemaphoreGive(s_lock);
   }
-  if (done) maybeDailyExport(calm);
+  if (done) localStorageMaybeDailyExport(calm);
   histDrain();
 }
 bool localStorageSleepReady() {
@@ -673,10 +671,11 @@ static void histNoteSpoolPatch(const LsEntryView& view) {
     pos += 4;
     if (pos + len > view.payload_len) break;
     float beforeV = 0.0f, afterV = 0.0f;
-    if (fid == LS_FID_REMAINING_WEIGHT) beforeV = before.remaining_weight;
+    const bool isUsed = fid == LS_FID_USED_WEIGHT || fid == LS_FID_REMAINING_WEIGHT;
+    if (isUsed) beforeV = before.used_weight;
     else if (fid == LS_FID_INITIAL_WEIGHT) beforeV = before.initial_weight;
     else if (fid == LS_FID_SPOOL_WEIGHT) beforeV = before.spool_weight;
-    if (len == 4 && (fid == LS_FID_REMAINING_WEIGHT || fid == LS_FID_INITIAL_WEIGHT || fid == LS_FID_SPOOL_WEIGHT))
+    if (len == 4 && (isUsed || fid == LS_FID_INITIAL_WEIGHT || fid == LS_FID_SPOOL_WEIGHT))
       memcpy(&afterV, p + pos, 4);
     LsHistoryEvent e = {};
     e.seq = view.seq;
@@ -684,7 +683,7 @@ static void histNoteSpoolPatch(const LsEntryView& view) {
     memcpy(e.ss_key, before.ss_key, LS_KEY_CHARS);
     e.ss_key[LS_KEY_CHARS] = '\0';
     e.source = s_cur_source;
-    e.kind = (fid == LS_FID_REMAINING_WEIGHT) ? LS_HIST_WEIGH : LS_HIST_CHANGE;
+    e.kind = isUsed ? LS_HIST_WEIGH : LS_HIST_CHANGE;
     e.field_id = fid;
     e.before = beforeV;
     e.after = afterV;
@@ -716,29 +715,9 @@ static void histDrain() {
     if (!ok) { logSD("History: append failed, file full"); break; }
   }
 }
-uint32_t localInventoryHistoryUsed() {
-  if (!s_inited || !s_dev) return 0;
-  const uint32_t per = LS_HISTORY_FILE_BYTES / LS_HISTORY_EVENT_BYTES;
-  const uint32_t prev = s_dev->hist_file > 1 ? (s_dev->hist_file - 1) * per : 0;
-  return (prev + s_dev->hist_used / LS_HISTORY_EVENT_BYTES) * LS_HISTORY_EVENT_BYTES;
-}
-bool localInventoryHistoryRead(uint32_t index, LsHistoryEvent* out) {
-  if (!out || !s_inited || !s_dev || !s_io.file_read) return false;
-  const uint32_t per = LS_HISTORY_FILE_BYTES / LS_HISTORY_EVENT_BYTES;
-  const uint32_t file = 1 + index / per;
-  const uint32_t slot = index % per;
-  if (file > s_dev->hist_file) return false;
-  if (file == s_dev->hist_file && slot * LS_HISTORY_EVENT_BYTES >= s_dev->hist_used) return false;
-  char pth[64];
-  lsPathHistoryFile(file, pth, sizeof(pth));
-  uint8_t buf[LS_HISTORY_EVENT_BYTES];
-  if (!s_io.file_read(s_io.ctx, pth, slot * LS_HISTORY_EVENT_BYTES, buf, sizeof(buf))) return false;
-  return lsHistoryDecode(buf, sizeof(buf), *out) == LS_OK;
-}
-
 static bool localArchiveReadSync(uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
   if (!s_arch_mtx || !s_arch_done) return false;
-  xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
+  if (xSemaphoreTake(s_arch_mtx, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
   (void)xSemaphoreTake(s_arch_done, 0);
   s_arch_op = 4;
   s_arch_id = slot;
@@ -747,31 +726,37 @@ static bool localArchiveReadSync(uint32_t slot, LsSpoolRec* sp, LsFilamentRec* f
   s_arch_rd_ven = ven;
   s_arch_status = 500;
   s_arch_req = true;
-  (void)xSemaphoreTake(s_arch_done, portMAX_DELAY);
-  const bool ok = s_arch_status == 200;
+  const bool got = xSemaphoreTake(s_arch_done, pdMS_TO_TICKS(5000)) == pdTRUE;
+  if (!got) s_arch_req = false;
+  const bool ok = got && s_arch_status == 200;
   xSemaphoreGive(s_arch_mtx);
   return ok;
 }
 
-static int archFindTag(void* ctx, const char* uid) {
+int localStorageArchiveFindTag(void* ctx, const char* uid) {
   (void)ctx;
-  return (s_dev && s_dev->archive) ? lsArchiveFindByTag(s_dev->archive, uid) : -1;
+  return (s_dev && s_dev->archive && s_dev->store) ? lsArchiveFindByTag(s_dev->store, s_dev->archive, uid) : -1;
 }
-static int archFindId(void* ctx, uint32_t id) {
+int localStorageArchiveFindId(void* ctx, uint32_t id) {
   (void)ctx;
   return (s_dev && s_dev->archive) ? lsArchiveFindByNumber(s_dev->archive, id) : -1;
 }
-static bool archReadCb(void* ctx, uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
+bool localStorageArchiveReadCb(void* ctx, uint32_t slot, LsSpoolRec* sp, LsFilamentRec* fil, LsVendorRec* ven) {
   (void)ctx;
   if (onLoopTask()) {
     return s_dev && lsStorageArchiveRead(s_dev, slot, *sp, *fil, *ven) == LS_OK;
   }
-  return localArchiveReadSync(slot, sp, fil, ven);
+  // Never wait for the loop while holding s_lock (K4a): the loop needs this
+  // lock in its own tick and in web handlers before it can serve the request.
+  if (s_lock) xSemaphoreGive(s_lock);
+  const bool ok = localArchiveReadSync(slot, sp, fil, ven);
+  if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+  return ok;
 }
 
 static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* status) {
   if (!s_arch_mtx || !s_arch_done) return false;
-  xSemaphoreTake(s_arch_mtx, portMAX_DELAY);
+  if (xSemaphoreTake(s_arch_mtx, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
   (void)xSemaphoreTake(s_arch_done, 0);
   s_arch_id = id;
   s_arch_op = op;
@@ -779,8 +764,9 @@ static bool archRequestSync(uint32_t id, uint8_t op, char* out, size_t n, int* s
   s_arch_out_size = n;
   s_arch_status = 500;
   s_arch_req = true;
-  (void)xSemaphoreTake(s_arch_done, portMAX_DELAY);
-  *status = s_arch_status;
+  const bool got = xSemaphoreTake(s_arch_done, pdMS_TO_TICKS(5000)) == pdTRUE;
+  if (!got) s_arch_req = false;
+  *status = got ? s_arch_status : 503;
   xSemaphoreGive(s_arch_mtx);
   return true;
 }
@@ -807,7 +793,9 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     if (s_last_boot == LS_ERR_NO_CARD) { code = "LS-02"; msg = "card missing"; }
     else if (s_last_boot == LS_ERR_CARD_BAD) { code = "LS-03"; msg = "card not readable"; }
     else if (s_last_boot == LS_ERR_NO_STAND) { code = "LS-06"; msg = "no valid stand"; }
+    else if (s_last_boot == LS_ERR_FOREIGN) { code = "LS-08"; msg = "foreign journal"; }
     else if (s_last_boot == LS_ERR_FORMAT_NEWER) { code = "LS-12"; msg = "firmware too old"; }
+    else if (s_last_boot == LS_ERR_FORMAT_OLD) { code = "LS-12"; msg = "older format"; }
     snprintf(out, out_size, "{\"message\":\"%s\",\"code\":\"%s\"}", msg, code);
     *status = 503;
     return true;
@@ -816,9 +804,11 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   // Loading guard first: archive operations may never touch a half loaded store.
   xSemaphoreTake(s_lock, portMAX_DELAY);
   const bool loading = s_dev->loading;
+  const bool importing = s_dev->import_store != nullptr || s_dev->wr_import != 0;
   xSemaphoreGive(s_lock);
-  if (loading) {
-    snprintf(out, out_size, "{\"message\":\"loading\",\"code\":\"LS-20\"}");
+  if (loading || importing) {
+    snprintf(out, out_size, "{\"message\":\"%s\",\"code\":\"LS-20\"}",
+             loading ? "loading" : "importing");
     *status = 503; return true;
   }
   s_web_seen = true;
@@ -830,6 +820,20 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   if (req.method && req.path) {
     const bool single = !strncmp(req.path, "/api/v1/spool/", 14) && !strchr(req.path + 14, '/');
     if (single && strcmp(req.method, "PATCH") == 0) {
+      if (req.body_len >= LS_HTTP_PATCH_MAX) {
+        snprintf(out, out_size, "{\"message\":\"body too large\",\"code\":\"\"}");
+        *status = 413; return true;  // W7: before any change
+      }
+      static const char* const PATCH_FIELDS[] = {
+          "rev_seq", "remaining_weight", "used_weight", "initial_weight", "spool_weight",
+          "archived", "location", "lot_nr", "last_used", "first_used", "price",
+          "comment", "extra" };
+      char bad[32];
+      if (lsBodyUnknownField(req.body, req.body_len, PATCH_FIELDS,
+                             sizeof(PATCH_FIELDS) / sizeof(PATCH_FIELDS[0]), bad)) {
+        snprintf(out, out_size, "{\"message\":\"unknown field\",\"code\":\"\"}");
+        *status = 400; return true;  // W6: never drop fields silently
+      }
       bool want = false;
       if (lsBodyArchived(req.body, req.body_len, &want)) {
         const uint32_t id = (uint32_t)atol(req.path + 14);
@@ -837,8 +841,10 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
         const int conflict = localArchiveConflict(id, req.body, req.body_len, out, out_size);
         if (conflict) { *status = conflict; return true; }
         if (lsBodyHasOtherFields(req.body, req.body_len)) {
-          char stripped[512];
-          lsStripArchived(req.body, req.body_len, stripped, sizeof(stripped));
+          if (!s_patch_buf) { *status = 503; return true; }
+          char* stripped = s_patch_buf;
+          char* noRev = s_patch_buf + LS_HTTP_PATCH_MAX;
+          lsStripArchived(req.body, req.body_len, stripped, LS_HTTP_PATCH_MAX);
           LsSpoolmanReq r2 = req;
           r2.body = (const uint8_t*)stripped;
           r2.body_len = strlen(stripped);
@@ -850,8 +856,7 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
             return archiveOpSync(id, 1, out, out_size, status);
           }
           if (!archiveOpSync(id, 2, out, out_size, status) || *status < 200 || *status >= 300) return true;
-          char noRev[512];
-          const size_t nlen = lsStripRevSeq(r2.body, r2.body_len, noRev, sizeof(noRev));
+          const size_t nlen = lsStripRevSeq(r2.body, r2.body_len, noRev, LS_HTTP_PATCH_MAX);
           if (nlen) { r2.body = (const uint8_t*)noRev; r2.body_len = nlen; }
           return localStorageHandle(r2, out, out_size, status);
         }
@@ -868,6 +873,7 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     }
   }
   xSemaphoreTake(s_lock, portMAX_DELAY);
+  s_store_readers++;
   LsCatalogIo cio = { nullptr, nullptr, 0 };
   (void)localStorageCatalogIo(&cio);
   char base[96];
@@ -876,7 +882,9 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
   const uint8_t prev_source = s_cur_source;
   s_cur_source = is_measure ? LS_SOURCE_TAG : LS_SOURCE_WEB;
   LsSpoolmanCtx ctx = { s_dev->store, s_dev->archive, commitRaw, nullptr, cio,
-                        base[0] ? base : nullptr, archFindTag, archFindId, archReadCb };
+                        base[0] ? base : nullptr, localStorageArchiveFindTag, localStorageArchiveFindId,
+                        localStorageArchiveReadCb, nullptr, localInventoryColdLoad, localInventoryColdSave,
+                        localInventoryCommentGet, localInventoryCommentSet, localInventoryArchiveCommentGet };
   const int code = lsSpoolmanHandle(ctx, req, out, out_size);
   s_cur_source = prev_source;
   if (code >= 400) {
@@ -884,9 +892,31 @@ bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, in
     lsSpoolmanLastError(ctx, ec);
     if (ec[0]) noteErr(ec);
   }
+  if (s_store_readers) s_store_readers--;
   xSemaphoreGive(s_lock);
   *status = code;
   return true;
+}
+void localStorageLockRaw() { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
+void localStorageUnlockRaw() { if (s_lock) xSemaphoreGive(s_lock); }
+bool localStorageAcquireReader(LsStore** store, LsArchiveIndex** archive) {
+  if (!localStorageReady() || !s_dev || !s_lock) return false;
+  localStorageLockRaw();
+  if (!s_dev->store || s_dev->loading || s_dev->import_store || s_dev->wr_import) {
+    localStorageUnlockRaw();
+    return false;
+  }
+  *store = s_dev->store;
+  *archive = s_dev->archive;
+  s_store_readers++;
+  localStorageUnlockRaw();
+  return true;
+}
+void localStorageReleaseReader() {
+  if (!s_lock) return;
+  localStorageLockRaw();
+  if (s_store_readers) s_store_readers--;
+  localStorageUnlockRaw();
 }
 void localInventoryLock() { s_web_seen = true; if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
 void localInventoryUnlock() { if (s_lock) xSemaphoreGive(s_lock); }
@@ -922,38 +952,6 @@ LocalStatusInfo localInventoryStatus() {
   }
   xSemaphoreGive(s_lock);
   return info;
-}
-bool localInventorySetAck(uint32_t seq, const char* name) {
-  if (!s_inited || !s_dev || !s_lock) return false;
-  xSemaphoreTake(s_lock, portMAX_DELAY);
-  const bool ok = lsArchiveSetAck(s_dev, seq, name);
-  xSemaphoreGive(s_lock);
-  return ok;
-}
-int32_t localStorageActiveSpoolCount() {
-  if (!s_inited || !s_dev || !s_lock) return -1;
-  xSemaphoreTake(s_lock, portMAX_DELAY);
-  int32_t count = 0;
-  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
-    if (lsRecordEmpty(s_dev->store->spools[i])) continue;
-    LsSpoolRec s;
-    if (lsStoreGetSpool(s_dev->store, (int)i, s) == LS_OK && !s.archived) count++;
-  }
-  xSemaphoreGive(s_lock);
-  return count;
-}
-int32_t localStorageWitnessSpoolId() {
-  if (!s_inited || !s_dev || !s_lock) return 0;
-  xSemaphoreTake(s_lock, portMAX_DELAY);
-  int32_t max_id = 0;
-  for (uint32_t i = 0; i < LS_MAX_ACTIVE_SPOOLS; i++) {
-    if (lsRecordEmpty(s_dev->store->spools[i])) continue;
-    LsSpoolRec s;
-    if (lsStoreGetSpool(s_dev->store, (int)i, s) == LS_OK && !s.archived && (int32_t)s.id > max_id)
-      max_id = (int32_t)s.id;
-  }
-  xSemaphoreGive(s_lock);
-  return max_id;
 }
 size_t localStorageTestJson(char* out, size_t n) {
   if (!out || n == 0) return 0;

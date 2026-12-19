@@ -15,6 +15,9 @@
 bool lsBodyArchived(const uint8_t* body, size_t len, bool* want);
 // True when the PATCH body carries fields besides archived and rev_seq.
 bool lsBodyHasOtherFields(const uint8_t* body, size_t len);
+// True when the JSON object carries a top-level key not in allowed (W6/W7).
+bool lsBodyUnknownField(const uint8_t* body, size_t len, const char* const* allowed,
+                        size_t count, char* out);
 // Reads rev_seq from a PATCH body (N-10 conflict protection).
 bool lsBodyRevSeqValue(const uint8_t* body, size_t len, uint32_t* out);
 // Copies body without the rev_seq member; returns 0 when it is absent.

@@ -24,9 +24,14 @@
 //    which seq on they are complete (N-26).
 //  - The archive index is small enough to stay in PSRAM; a tag lookup
 //    never reads the archive file (N-13).
+//  - PSRAM holds only the compact hot records (variant a): long and
+//    rarely used fields, all extra values and all comments live in
+//    fixed-size card files and are loaded when an entity is opened.
+//  - Tags are one common table (UID, owner, free format, added) with a
+//    global limit of 2000, shared by spools and filaments.
 // ============================================================
 
-#define LS_FORMAT_VERSION               1u
+#define LS_FORMAT_VERSION               2u
 #define LS_DEFAULT_DIAMETER_MM          1.75f
 
 #define LS_MAX_ACTIVE_SPOOLS            400u
@@ -34,30 +39,44 @@
 #define LS_MAX_VENDORS                  100u
 #define LS_MAX_FILAMENTS                400u
 #define LS_MAX_FIELD_DEFS               32u
+#define LS_MAX_TAGS                     2000u
 
 #define LS_MAX_COMMENT_CHARS            1024u
 #define LS_MAX_COMMENT_BYTES            4096u
+#define LS_COMMENT_BUF_BYTES            (LS_MAX_COMMENT_BYTES + 1u)
 #define LS_COMMENT_PREVIEW_CHARS        200u
 
 #define LS_KEY_CHARS                    8u
 #define LS_INV_ID_CHARS                 8u
+// Legacy in-memory tag slots kept only so old callers can seed records; the
+// canonical tag store is the common table in LsStore (unlimited per owner).
 #define LS_MAX_TAGS_PER_SPOOL           2u
 #define LS_MAX_OLD_IDS                  16u
 #define LS_DELETE_MARKS                 1000u
-#define LS_CONSUMER_SLOTS               2u
+#define LS_CONSUMER_SLOTS               8u
 #define LS_UID_PACK_BYTES               16u
 #define LS_UID_CHARS_MAX                32u
 
 // Fixed record sizes in bytes. Every record size divides the 4 KB state
 // piece, and every segment of the state image starts on a piece boundary,
 // so a change during a state write never tears a record across two pieces.
-#define LS_VENDOR_RECORD_BYTES          256u
-#define LS_FILAMENT_RECORD_BYTES        512u
-#define LS_SPOOL_RECORD_BYTES           512u
+#define LS_VENDOR_RECORD_BYTES          128u
+#define LS_FILAMENT_RECORD_BYTES        256u
+#define LS_SPOOL_RECORD_BYTES           128u
 #define LS_FIELD_DEF_RECORD_BYTES       128u
-#define LS_ARCHIVE_INDEX_BYTES          56u
+#define LS_ARCHIVE_INDEX_BYTES          16u
 #define LS_DELETE_MARK_BYTES            16u
-#define LS_CONSUMER_BYTES               16u
+#define LS_CONSUMER_BYTES               28u
+#define LS_TAG_RECORD_BYTES             64u
+
+// Cold record sizes (card files and archive record). These are encoded
+// compactly and padded to the fixed slot size of their card file.
+#define LS_VENDOR_COLD_BYTES            770u
+#define LS_FILAMENT_COLD_BYTES          966u
+#define LS_SPOOL_COLD_BYTES             647u
+#define LS_VENDOR_COLD_SLOT             1024u
+#define LS_FILAMENT_COLD_SLOT           1024u
+#define LS_SPOOL_COLD_SLOT              1024u
 
 // Flash buffer: 16 sectors of 4 KB = 64 KB (0xA1000..0xB1000).
 #define LS_FLASH_BUFFER_BYTES           (64u * 1024u)
@@ -78,21 +97,23 @@
 #define LS_HISTORY_SECTOR_BYTES         4096u
 #define LS_HISTORY_EVENTS_PER_SECTOR    (LS_HISTORY_SECTOR_BYTES / LS_HISTORY_EVENT_BYTES)
 
-// Archive record embeds the spool together with its filament and vendor.
-#define LS_ARCHIVE_RECORD_BYTES         (LS_SPOOL_RECORD_BYTES + LS_FILAMENT_RECORD_BYTES + LS_VENDOR_RECORD_BYTES)
+// Archive record embeds the hot spool, filament and vendor records, their
+// cold fields and the three comments in one fixed 4 KB record.
+#define LS_ARCHIVE_RECORD_BYTES         4096u
 
-// State image layout (512 KB file on the card; the image is 114 pieces of
+// State image layout (512 KB file on the card; the image is 82 pieces of
 // 4 KB, the rest of the file stays free).
 #define LS_STATE_HEADER_BYTES           64u
 #define LS_STATE_PIECE_BYTES            4096u
-#define LS_STATE_PIECES                 114u
+#define LS_STATE_PIECES                 82u
 #define LS_STATE_BYTES                  (LS_STATE_PIECES * LS_STATE_PIECE_BYTES)
 
 static_assert(LS_FLASH_SECTORS == 16, "the flash buffer has 16 sectors");
-static_assert(LS_STATE_BYTES == 466944u, "the state image is 114 pieces");
+static_assert(LS_STATE_BYTES == 335872u, "the state image is 82 pieces");
 static_assert(LS_STATE_BYTES <= 512u * 1024u, "the state image fits 512 KB");
 static_assert(4096u % LS_VENDOR_RECORD_BYTES == 0 && 4096u % LS_FILAMENT_RECORD_BYTES == 0 &&
-              4096u % LS_SPOOL_RECORD_BYTES == 0 && 4096u % LS_FIELD_DEF_RECORD_BYTES == 0,
+              4096u % LS_SPOOL_RECORD_BYTES == 0 && 4096u % LS_FIELD_DEF_RECORD_BYTES == 0 &&
+              4096u % LS_TAG_RECORD_BYTES == 0 && 4096u % LS_ARCHIVE_INDEX_BYTES == 0,
               "records divide the state piece");
 
 enum LsStatus : uint8_t {
@@ -134,47 +155,58 @@ enum LsFieldType : uint8_t {
   LS_FT_INT = 1,
   LS_FT_FLOAT = 2,
   LS_FT_BOOL = 3,
+  LS_FT_INT_RANGE = 4,
+  LS_FT_FLOAT_RANGE = 5,
+  LS_FT_DATETIME = 6,
+  LS_FT_CHOICE = 7,
 };
 
 // Which nullable fields a record actually carries. A record field is
 // absent when its bit is clear, not when its number is zero.
 #define LS_VENV_EMPTY_SPOOL_WEIGHT      (1u << 0)
+#define LS_VENV_EXTERNAL_ID             (1u << 1)
 #define LS_FILV_PRICE                   (1u << 0)
 #define LS_FILV_WEIGHT                  (1u << 1)
 #define LS_FILV_SPOOL_WEIGHT            (1u << 2)
 #define LS_FILV_EXTRUDER_TEMP           (1u << 3)
 #define LS_FILV_BED_TEMP                (1u << 4)
 #define LS_SPV_FILAMENT                 (1u << 0)
-#define LS_SPV_REMAINING                (1u << 1)
+#define LS_SPV_USED                     (1u << 1)
+#define LS_SPV_REMAINING                LS_SPV_USED  // old name, now used_weight
 #define LS_SPV_INITIAL                  (1u << 2)
 #define LS_SPV_SPOOL_WEIGHT             (1u << 3)
 #define LS_SPV_REGISTERED               (1u << 4)
 #define LS_SPV_FIRST_USED               (1u << 5)
 #define LS_SPV_LAST_USED                (1u << 6)
+#define LS_SPV_PRICE                    (1u << 7)
 
-#define LS_EXTRA_BYTES                  96u
-#define LS_EXTRA_KEY_MAX                15u
-#define LS_EXTRA_VALUE_MAX              48u
+#define LS_EXTRA_BYTES                  512u
+#define LS_EXTRA_KEY_MAX                48u
+#define LS_EXTRA_VALUE_MAX              480u
 
-#define LS_VENDOR_NAME_MAX              48u
-#define LS_FIL_MATERIAL_MAX             24u
+#define LS_VENDOR_NAME_MAX              64u
+#define LS_VENDOR_EXTID_MAX             256u
+#define LS_FIL_MATERIAL_MAX             64u
 #define LS_FIL_NAME_MAX                 64u
 #define LS_FIL_COLOR_MAX                10u
-#define LS_FIL_MULTI_MAX                48u
+#define LS_FIL_MULTI_MAX                128u
 #define LS_FIL_DIRECTION_MAX            16u
-#define LS_FIL_ARTICLE_MAX              40u
-#define LS_FIL_EXTID_MAX                80u
-#define LS_SPOOL_LOCATION_MAX           48u
-#define LS_SPOOL_LOT_MAX                32u
+#define LS_FIL_ARTICLE_MAX              64u
+#define LS_FIL_EXTID_MAX                256u
+#define LS_SPOOL_LOCATION_MAX           64u
+#define LS_SPOOL_LOT_MAX                64u
 #define LS_FIELDDEF_KEY_MAX             24u
 #define LS_FIELDDEF_NAME_MAX            32u
-#define LS_FIELDDEF_DEFAULT_MAX         32u
-#define LS_CONSUMER_NAME_MAX            8u
+#define LS_FIELDDEF_DEFAULT_MAX         24u
+#define LS_FIELDDEF_UNIT_MAX            8u
+#define LS_FIELDDEF_CHOICES_MAX         64u
+#define LS_TAG_FORMAT_MAX               31u
+#define LS_CONSUMER_NAME_MAX            24u
 #define LS_TAG_UID_CHARS                (LS_UID_CHARS_MAX + 1u)
 
 // Free extra fields as key/value pairs in one compact blob (TLV).
 struct LsExtra {
-  uint8_t len;
+  uint16_t len;
   uint8_t data[LS_EXTRA_BYTES];
 };
 
@@ -186,7 +218,9 @@ struct LsVendorRec {
   uint32_t valid;
   char name[LS_VENDOR_NAME_MAX];
   float empty_spool_weight;
+  // Cold fields (card file, not in the PSRAM hot record).
   LsExtra extra;
+  char external_id[LS_VENDOR_EXTID_MAX];
 };
 
 struct LsFilamentRec {
@@ -198,18 +232,19 @@ struct LsFilamentRec {
   uint32_t vendor_id;
   char material[LS_FIL_MATERIAL_MAX];
   char name[LS_FIL_NAME_MAX];
-  char article_number[LS_FIL_ARTICLE_MAX];
-  char external_id[LS_FIL_EXTID_MAX];
   char color_hex[LS_FIL_COLOR_MAX];
-  char multi_color_hexes[LS_FIL_MULTI_MAX];
   char multi_color_direction[LS_FIL_DIRECTION_MAX];
-  float price;
   float density;
   float diameter;
   float weight;
   float spool_weight;
   int16_t extruder_temp;
   int16_t bed_temp;
+  // Cold fields (card file, not in the PSRAM hot record).
+  char article_number[LS_FIL_ARTICLE_MAX];
+  char external_id[LS_FIL_EXTID_MAX];
+  char multi_color_hexes[LS_FIL_MULTI_MAX];
+  float price;
   LsExtra extra;
 };
 
@@ -225,32 +260,56 @@ struct LsSpoolRec {
   uint32_t updated_at;
   uint32_t valid;
   uint32_t filament_id;
-  float remaining_weight;
+  float used_weight;
   float initial_weight;
   float spool_weight;
   uint32_t registered;
   uint32_t first_used;
   uint32_t last_used;
   uint8_t archived;
+  char location[LS_SPOOL_LOCATION_MAX];
+  // Legacy in-memory tag seeds (never part of the hot record). The
+  // canonical tags live in the common LsStore tag table.
   uint8_t tag_count;
   LsTag tags[LS_MAX_TAGS_PER_SPOOL];
+  // Cold fields (card file, not in the PSRAM hot record).
+  char lot_nr[LS_SPOOL_LOT_MAX];
+  float price;
   uint8_t old_id_count;
   uint32_t old_ids[LS_MAX_OLD_IDS];
-  char location[LS_SPOOL_LOCATION_MAX];
-  char lot_nr[LS_SPOOL_LOT_MAX];
   LsExtra extra;
 };
 
 struct LsFieldDef {
   uint32_t id;
+  char ss_key[LS_KEY_CHARS + 1u];
   uint32_t rev_seq;
   uint32_t updated_at;
-  uint8_t target;      // LsType: vendor, filament or spool
-  uint8_t field_type;  // LsFieldType
+  uint32_t valid;
+  uint8_t target;       // LsType: vendor, filament or spool
+  uint8_t field_type;   // LsFieldType
+  uint8_t multi_choice;
+  uint8_t entity_type;  // LsType (Spoolman entity_type)
+  int16_t order;
   char key[LS_FIELDDEF_KEY_MAX];
   char name[LS_FIELDDEF_NAME_MAX];
   char default_value[LS_FIELDDEF_DEFAULT_MAX];
+  char unit[LS_FIELDDEF_UNIT_MAX];
+  char choices[LS_FIELDDEF_CHOICES_MAX];
 };
+
+// Common tag table record (64 bytes in PSRAM and in the state image).
+struct LsTagRec {
+  uint8_t uid[LS_UID_PACK_BYTES];
+  uint8_t uid_len;
+  uint8_t owner_type;  // LS_TYPE_SPOOL or LS_TYPE_FILAMENT
+  uint16_t reserved;
+  uint32_t owner_id;
+  uint32_t added;
+  char format[LS_TAG_FORMAT_MAX + 1u];
+  uint32_t reserved2;
+};
+static_assert(sizeof(LsTagRec) == LS_TAG_RECORD_BYTES, "tag record is exactly its slot");
 
 // ------------------------------------------------------------
 //  Helpers: CRC, UTF-8, keys, extra
@@ -276,9 +335,14 @@ bool lsExtraRemove(LsExtra* e, const char* key);
 // Tag UIDs are compared as uppercase hex digits only (spec section 5).
 void lsUidNormalize(const char* in, char* out, size_t out_size);
 uint8_t lsUidPack(const char* uid, uint8_t out[LS_UID_PACK_BYTES]);
+void lsUidUnpack(const uint8_t* packed, uint8_t len, char* out, size_t out_size);
 
 // Material default density and 1.75 mm diameter from the existing tables.
 void lsFilamentApplyDefaults(LsFilamentRec* rec);
+
+// Derived spool values (Spoolman semantics).
+float lsSpoolRemainingWeight(const LsSpoolRec& rec);
+bool lsSpoolUsedLength(const LsSpoolRec& sp, const LsFilamentRec* fil, float* used_m, float* rem_m);
 
 // ------------------------------------------------------------
 //  Records: fixed size, header, CRC32, reserve
@@ -292,6 +356,14 @@ LsStatus lsSpoolEncode(const LsSpoolRec& rec, uint8_t* out, size_t out_size);
 LsStatus lsSpoolDecode(const uint8_t* in, size_t in_size, LsSpoolRec& out);
 LsStatus lsFieldDefEncode(const LsFieldDef& rec, uint8_t* out, size_t out_size);
 LsStatus lsFieldDefDecode(const uint8_t* in, size_t in_size, LsFieldDef& out);
+
+// Cold record codecs (long fields, extras).
+LsStatus lsVendorColdEncode(const LsVendorRec& rec, uint8_t* out, size_t out_size);
+LsStatus lsVendorColdDecode(const uint8_t* in, size_t in_size, LsVendorRec& out);
+LsStatus lsFilamentColdEncode(const LsFilamentRec& rec, uint8_t* out, size_t out_size);
+LsStatus lsFilamentColdDecode(const uint8_t* in, size_t in_size, LsFilamentRec& out);
+LsStatus lsSpoolColdEncode(const LsSpoolRec& rec, uint8_t* out, size_t out_size);
+LsStatus lsSpoolColdDecode(const uint8_t* in, size_t in_size, LsSpoolRec& out);
 
 uint8_t  lsRecordVersion(const uint8_t* rec);
 uint8_t  lsRecordType(const uint8_t* rec);
@@ -324,6 +396,9 @@ enum LsEntryType : uint8_t {
   // Compact creation entry for API-created spools: 8 byte ss_key followed by
   // a FIELDS payload with only the set fields (N-03: only changed fields).
   LS_ENTRY_NEW_SPOOL_FIELDS = 11,
+  // Common tag table update (link/unlink) and a setting change.
+  LS_ENTRY_TAG = 12,
+  LS_ENTRY_SETTING = 13,
 };
 
 struct LsEntryView {
@@ -349,7 +424,7 @@ size_t lsPayloadDelete(uint8_t target, uint32_t id, uint8_t out[5]);
 size_t lsPayloadAck(uint8_t slot, uint32_t ack_seq, uint8_t out[5]);
 
 // ------------------------------------------------------------
-//  Deletion marks, consumers, state
+//  Deletion marks, consumers, tags, state
 // ------------------------------------------------------------
 
 struct LsDeleteMark {
@@ -375,13 +450,20 @@ struct LsStore {
   uint32_t buffer_base_seq;  // last buffer seq included before the state write started
   uint16_t marks_head;   // next mark to overwrite (oldest when full)
   uint16_t marks_count;  // marks in the ring, up to LS_DELETE_MARKS
+  char setting_currency[8];
+  uint8_t setting_round_prices;
+  uint8_t reserved_settings[3];
   LsDeleteMark marks[LS_DELETE_MARKS];
   LsConsumer consumers[LS_CONSUMER_SLOTS];
+  LsTagRec tags[LS_MAX_TAGS];
   uint8_t vendors[LS_MAX_VENDORS][LS_VENDOR_RECORD_BYTES];
   uint8_t filaments[LS_MAX_FILAMENTS][LS_FILAMENT_RECORD_BYTES];
   uint8_t spools[LS_MAX_ACTIVE_SPOOLS][LS_SPOOL_RECORD_BYTES];
   uint8_t field_defs[LS_MAX_FIELD_DEFS][LS_FIELD_DEF_RECORD_BYTES];
+  char field_choices[LS_MAX_FIELD_DEFS][LS_FIELDDEF_CHOICES_MAX];
 };
+
+static_assert(sizeof(LsStore) <= 317000u, "hot store fits its share");
 
 void lsStoreInit(LsStore* s, const char* inventory_id, uint32_t start_seq);
 uint32_t lsStoreNextSeq(LsStore* s);
@@ -399,6 +481,7 @@ int lsStoreFindSpoolByTag(const LsStore* s, const char* uid);
 int lsStoreFindVendorById(const LsStore* s, uint32_t id);
 int lsStoreFindFilamentById(const LsStore* s, uint32_t id);
 int lsStoreFindFieldDef(const LsStore* s, uint8_t target, const char* key);
+int lsStoreFindFieldDefById(const LsStore* s, uint32_t id);
 bool lsStoreKeyTaken(const LsStore* s, const char* key);
 
 LsStatus lsStoreGetSpool(const LsStore* s, int slot, LsSpoolRec& out);
@@ -407,12 +490,29 @@ LsStatus lsStoreGetVendor(const LsStore* s, int slot, LsVendorRec& out);
 LsStatus lsStoreGetFieldDef(const LsStore* s, int slot, LsFieldDef& out);
 LsStatus lsStoreFindSpoolRec(const LsStore* s, uint32_t id, LsSpoolRec& out);
 
+// Common tag table operations.
+int lsStoreFindTag(const LsStore* s, const char* uid);
+bool lsStoreTagOwner(const LsStore* s, const char* uid, uint8_t* owner_type, uint32_t* owner_id);
+LsStatus lsStoreTagAdd(LsStore* s, const char* uid, uint8_t owner_type, uint32_t owner_id,
+                       const char* format, uint32_t added);
+LsStatus lsStoreTagUpsert(LsStore* s, const char* uid, uint8_t owner_type, uint32_t owner_id,
+                          const char* format, uint32_t added);
+bool lsStoreTagRemove(LsStore* s, const char* uid, uint8_t owner_type, uint32_t owner_id);
+void lsStoreTagRemoveOwner(LsStore* s, uint8_t owner_type, uint32_t owner_id);
+uint32_t lsStoreTagCount(const LsStore* s);
+uint16_t lsStoreTagCountForOwner(const LsStore* s, uint8_t owner_type, uint32_t owner_id);
+bool lsStoreTagGetForOwner(const LsStore* s, uint8_t owner_type, uint32_t owner_id, uint16_t index,
+                           LsTagRec& out);
+void lsStoreTagSeedLegacy(LsStore* s, uint8_t owner_type, uint32_t owner_id,
+                          const LsSpoolRec& sp);
+
 LsStatus lsStoreApplyEntry(LsStore* s, const uint8_t* entry, size_t len);
 LsStatus lsStoreDeleteRecord(LsStore* s, uint8_t target, uint32_t id, uint32_t seq);
 LsStatus lsStoreUnslotSpool(LsStore* s, uint32_t id);
 
 bool lsStoreFullResyncRequired(const LsStore* s, uint32_t since);
 LsStatus lsStoreSetAck(LsStore* s, uint8_t slot, const char* name, uint32_t ack_seq);
+LsStatus lsStoreSetSetting(LsStore* s, uint8_t which, const char* value);
 
 size_t lsStateEncode(const LsStore* s, uint8_t* out, size_t out_size);
 LsStatus lsStateDecode(LsStore* s, const uint8_t* in, size_t in_len);
@@ -427,38 +527,68 @@ bool lsStateApplySlice(LsStore* s, uint32_t offset, const uint8_t* in, uint32_t 
 //  Archive (N-13)
 // ------------------------------------------------------------
 
+// Slim archive index entry: id, rev_seq, packed ss_key (5 bytes, Crockford
+// Base32 = 40 bits) and a 3 byte seal (0xA5 marker + CRC16). 16 bytes keeps
+// the fixed PSRAM budget under 350 KB with the common tag table.
 struct LsArchiveIndexEntry {
   uint32_t spool_id;
   uint32_t rev_seq;
-  char ss_key[LS_KEY_CHARS];
-  uint8_t tag_count;
-  uint8_t tag_len[LS_MAX_TAGS_PER_SPOOL];
-  uint8_t tags[LS_MAX_TAGS_PER_SPOOL][LS_UID_PACK_BYTES];
-  uint8_t reserved[5];
+  uint8_t key5[5];
+  uint8_t seal[3];
 };
 static_assert(sizeof(LsArchiveIndexEntry) == LS_ARCHIVE_INDEX_BYTES, "archive index entry is exactly its slot");
 
-// PSRAM only (about 112 KB), see LsStore above.
+// PSRAM only (about 32 KB), see LsStore above.
 struct LsArchiveIndex {
   uint32_t count;
   LsArchiveIndexEntry entries[LS_MAX_ARCHIVE_SPOOLS];
 };
 
+// 350 KB budget covers the hot PSRAM data (store + archive index), including
+// all 400 active and 2000 archived spools and 2000 tags. LsStorage scratch
+// buffers (~9 KB) and the temporary import store during an import are not hot
+// data and are accounted for separately on the board (2 MB PSRAM).
+static_assert(sizeof(LsStore) + sizeof(LsArchiveIndex) <= 350000u,
+              "hot store and archive index fit the 350 KB PSRAM budget");
+
 void lsArchiveInit(LsArchiveIndex* a);
-// The reserved bytes hold a CRC32 and a marker for new entries; entries from
-// older firmware (marker 0) stay valid so a firmware update keeps the index.
 void lsArchiveIndexSeal(LsArchiveIndexEntry* e);
 bool lsArchiveIndexEntryValid(const LsArchiveIndexEntry* e);
+void lsArchiveIndexEntryKey(const LsArchiveIndexEntry* e, char out[LS_KEY_CHARS + 1u]);
+void lsArchiveIndexEntrySetKey(LsArchiveIndexEntry* e, const char* key);
+bool lsArchiveIndexEntryKeyIs(const LsArchiveIndexEntry* e, const char* key);
 LsStatus lsArchiveIndexAdd(LsArchiveIndex* a, const LsSpoolRec& spool);
 bool lsArchiveIndexRemove(LsArchiveIndex* a, uint32_t spool_id);
+int lsArchiveFindByTag(const LsStore* store, const LsArchiveIndex* a, const char* uid);
 int lsArchiveFindByTag(const LsArchiveIndex* a, const char* uid);
 int lsArchiveFindByNumber(const LsArchiveIndex* a, uint32_t id);
 bool lsArchiveKeyTaken(const LsArchiveIndex* a, const char* key);
 
+// Archive record with comments (fixed 4 KB): hot records, cold records and
+// the three comments, length-prefixed. Old simple encode/decode wrappers
+// carry no comments.
+struct LsArchiveInput {
+  const LsSpoolRec* spool;
+  const LsFilamentRec* fil;
+  const LsVendorRec* ven;
+  const char* comments[3];  // spool, filament, vendor (may be null)
+};
+struct LsArchiveComments {
+  char* buf[3];
+  size_t cap[3];
+};
+struct LsArchiveDecoded {
+  LsSpoolRec* spool;
+  LsFilamentRec* fil;
+  LsVendorRec* ven;
+  LsArchiveComments comments;
+};
 size_t lsArchiveRecordEncode(const LsSpoolRec& spool, const LsFilamentRec& fil,
                              const LsVendorRec& ven, uint8_t* out, size_t out_size);
+size_t lsArchiveRecordEncodeFull(const LsArchiveInput& in, uint8_t* out, size_t out_size);
 LsStatus lsArchiveRecordDecode(const uint8_t* in, size_t in_size, LsSpoolRec& spool,
                                LsFilamentRec& fil, LsVendorRec& ven);
+LsStatus lsArchiveRecordDecodeInto(const uint8_t* in, size_t in_size, LsArchiveDecoded& out);
 LsStatus lsArchiveRecordReadIndex(const uint8_t* in, size_t in_size, LsArchiveIndexEntry& out);
 
 // ------------------------------------------------------------

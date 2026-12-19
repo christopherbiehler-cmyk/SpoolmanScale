@@ -5216,6 +5216,8 @@ const char* const STRINGS[][3] = {
   { "Nicht angelegt: 400 aktive Spulen sind das Maximum. Bitte zuerst eine Spule archivieren.",
     "Not created: 400 active spools is the maximum. Please archive a spool first.",
     "Non créée : 400 bobines actives maximum. Archivez d'abord une bobine." },  // STR_TAGNEW_CREATE_FULL
+  { "Aufgelegter Spule folgen", "Follow the spool on the scale",
+    "Suivre la bobine sur la balance" },  // STR_W_INV_FOLLOW
 };
 
 StringID tagWriteResultString(uint8_t code) {

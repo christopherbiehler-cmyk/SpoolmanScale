@@ -56,8 +56,8 @@ static void pumpBoot() {
 static LsSpoolRec makeSpool(uint32_t id, const char* key) {
   LsSpoolRec s = {};
   s.id = id; strcpy(s.ss_key, key);
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
-  s.filament_id = 3; s.remaining_weight = 800.0f; s.initial_weight = 1000.0f;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.filament_id = 3; s.used_weight = 800.0f; s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f;
   return s;
 }
@@ -92,7 +92,9 @@ static bool archiveConsistent(const LsArchiveIndex* arch) {
     LsSpoolRec sp; LsFilamentRec f; LsVendorRec v;
     if (lsStorageArchiveRead(&g_b_dev, i, sp, f, v) != LS_OK) return false;
     if (sp.id != e.spool_id) return false;
-    if (strncmp(sp.ss_key, e.ss_key, LS_KEY_CHARS) != 0) return false;
+    char ek[LS_KEY_CHARS + 1u];
+    lsArchiveIndexEntryKey(&e, ek);
+    if (strncmp(sp.ss_key, ek, LS_KEY_CHARS) != 0) return false;
   }
   return true;
 }
@@ -151,7 +153,8 @@ static void checkArchiveResult(bool* sawActive, bool* sawArchived) {
     assert(g_b_st.seq >= rev);
     LsSpoolRec sp; LsFilamentRec f; LsVendorRec v;
     assert(lsStorageArchiveRead(&g_b_dev, (uint32_t)ai, sp, f, v) == LS_OK);
-    assert(sp.id == 12 && sp.archived == 1 && sp.tag_count == 1);
+    assert(sp.id == 12 && sp.archived == 1);
+    assert(lsStoreTagCountForOwner(&g_b_st, LS_TYPE_SPOOL, 12) == 1);
     // The change list reports an upsert archived true, never a delete.
     LsChange c;
     assert(lsStoreNextChange(&g_b_st, &g_b_arch, 10, &c));
@@ -225,7 +228,8 @@ static void checkRestoreResult(bool* sawActive, bool* sawArchived) {
     assert(g_b_arch.count == 2);
     LsSpoolRec sp; LsFilamentRec f; LsVendorRec v;
     assert(lsStorageArchiveRead(&g_b_dev, (uint32_t)ai, sp, f, v) == LS_OK);
-    assert(sp.id == 12 && sp.tag_count == 1);
+    assert(sp.id == 12);
+    assert(lsStoreTagCountForOwner(&g_b_st, LS_TYPE_SPOOL, 12) == 1);
     assert(lsStoreFindFilamentById(&g_b_st, 3) < 0);  // restore not applied
     assert(lsStoreFindVendorById(&g_b_st, 7) < 0);
   } else {
@@ -281,6 +285,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     "-I", str(root / "src"), "-I", str(root / "test"),
                     str(cpp),
                     str(root / "src/services/local_storage.cpp"),
+                    str(root / "src/services/local_storage_archive.cpp"),
                     str(root / "src/services/local_store_format.cpp"),
                     str(root / "src/services/local_store_entries.cpp"),
                     str(root / "src/services/local_store.cpp"),

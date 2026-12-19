@@ -19,8 +19,8 @@ static LsSpoolRec spool(uint32_t id, const char* key) {
   LsSpoolRec s = {};
   s.id = id;
   strcpy(s.ss_key, key);
-  s.valid = LS_SPV_REMAINING;
-  s.remaining_weight = 500.0f;
+  s.valid = LS_SPV_USED;
+  s.used_weight = 500.0f;
   return s;
 }
 
@@ -98,7 +98,7 @@ int main() {
     assert(s2.consumers[1].ack_seq == 0 && s2.consumers[1].name[0] == '\0');
     assert(lsStoreSetAck(&s2, 0, "app", 42) == LS_OK);
     assert(lsStoreSetAck(&s2, 1, "desk", 77) == LS_OK);
-    assert(lsStoreSetAck(&s2, 2, "x", 1) == LS_ERR_BAD_ARG);
+    assert(lsStoreSetAck(&s2, LS_CONSUMER_SLOTS, "x", 1) == LS_ERR_BAD_ARG);
     // Ack is only set by an ack, never by itself when records change.
     assert(lsStoreNextSeq(&s2) == 1);
     assert(s2.consumers[0].ack_seq == 42 && s2.consumers[1].ack_seq == 77);

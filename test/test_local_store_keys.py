@@ -16,8 +16,8 @@ static LsSpoolRec spool(uint32_t id, const char* key) {
   LsSpoolRec s = {};
   s.id = id;
   strcpy(s.ss_key, key);
-  s.valid = LS_SPV_REMAINING;
-  s.remaining_weight = 500.0f;
+  s.valid = LS_SPV_USED;
+  s.used_weight = 500.0f;
   return s;
 }
 
@@ -90,7 +90,7 @@ int main() {
   LsSpoolRec before;
   assert(lsStoreFindSpoolRec(&g_store, 2, before) == LS_OK);
   LsSpoolRec after = before;
-  after.remaining_weight = 123.0f;
+  after.used_weight = 123.0f;
   strcpy(after.location, "Box B");
   after.updated_at = 555;
   uint8_t pay[256]; size_t plen = 0;
@@ -106,7 +106,7 @@ int main() {
   LsSpoolRec now;
   assert(lsStoreFindSpoolRec(&g_store, 2, now) == LS_OK);
   assert(strcmp(now.ss_key, "H4N2RZ8B") == 0);
-  assert(now.remaining_weight == 123.0f && strcmp(now.location, "Box B") == 0);
+  assert(now.used_weight == 123.0f && strcmp(now.location, "Box B") == 0);
   return 0;
 }
 '''

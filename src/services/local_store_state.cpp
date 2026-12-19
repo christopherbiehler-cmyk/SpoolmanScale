@@ -27,6 +27,8 @@ static const LsStateSeg STATE_SEGS[] = {
   { LS_ST_OFF_FIELDDEFS, LS_ST_FIELD_BYTES, 4 },
   { LS_ST_OFF_MARKS, LS_ST_MARK_BYTES, 5 },
   { LS_ST_OFF_CONSUMERS, LS_ST_CONSUMER_BYTES, 6 },
+  { LS_ST_OFF_TAGS, LS_ST_TAG_BYTES, 7 },
+  { LS_ST_OFF_CHOICES, LS_ST_CHOICES_BYTES, 8 },
 };
 static_assert(LS_ST_OFF_CONSUMERS + LS_ST_CONSUMER_BYTES <= LS_STATE_BYTES,
               "the state segments fit the image");
@@ -43,6 +45,9 @@ static void stateHeaderNoCrc(const LsStore* s, uint8_t hdr[LS_ST_DATA]) {
   lsPutU16(hdr + LS_ST_OFF_COUNT, s->marks_count);
   lsPutU32(hdr + LS_ST_OFF_SPOOLMAX, s->spool_number_max);
   lsPutU32(hdr + LS_ST_OFF_BASE, s->buffer_base_seq);
+  for (size_t i = 0; i < sizeof(s->setting_currency) && s->setting_currency[i]; i++)
+    hdr[LS_ST_OFF_CURRENCY + i] = (uint8_t)s->setting_currency[i];
+  hdr[LS_ST_OFF_ROUND] = s->setting_round_prices;
 }
 
 static void stateEncodeMark(const LsDeleteMark& m, uint8_t out[LS_DELETE_MARK_BYTES]) {
@@ -55,14 +60,16 @@ static void stateEncodeMark(const LsDeleteMark& m, uint8_t out[LS_DELETE_MARK_BY
 static void stateEncodeConsumer(const LsConsumer& c, uint8_t out[LS_CONSUMER_BYTES]) {
   memset(out, 0, LS_CONSUMER_BYTES);
   memcpy(out, c.name, LS_CONSUMER_NAME_MAX);
-  lsPutU32(out + 8, c.ack_seq);
+  lsPutU32(out + LS_CONSUMER_NAME_MAX, c.ack_seq);
 }
 
 static const uint8_t* stateArrayOf(const LsStore* s, uint8_t kind) {
   if (kind == 1) return &s->vendors[0][0];
   if (kind == 2) return &s->filaments[0][0];
   if (kind == 3) return &s->spools[0][0];
-  return &s->field_defs[0][0];
+  if (kind == 4) return &s->field_defs[0][0];
+  if (kind == 7) return (const uint8_t*)&s->tags[0];
+  return (const uint8_t*)&s->field_choices[0][0];
 }
 
 struct LsFillCtx {
@@ -81,7 +88,9 @@ static void stateFillRecords(const LsFillCtx& c, uint32_t a, uint32_t b) {
     const uint32_t rs = c.seg_start + i * rec;
     const uint32_t lo = rs > a ? rs : a;
     const uint32_t hi = rs + rec < b ? rs + rec : b;
-    uint8_t tmp[LS_DELETE_MARK_BYTES];
+    constexpr uint32_t kRecTmp = LS_DELETE_MARK_BYTES > LS_CONSUMER_BYTES
+                                     ? LS_DELETE_MARK_BYTES : LS_CONSUMER_BYTES;
+    uint8_t tmp[kRecTmp];
     if (c.kind == 5) stateEncodeMark(c.s->marks[i], tmp);
     else stateEncodeConsumer(c.s->consumers[i], tmp);
     memcpy(c.out + (lo - c.offset), tmp + (lo - rs), hi - lo);
@@ -101,11 +110,11 @@ static void stateFillSlice(const LsStore* s, uint32_t offset, uint8_t* out, uint
     if (a >= b) continue;
     if (g.kind == 0) {
       memcpy(out + (a - offset), hdr + (a - gs), b - a);
-    } else if (g.kind <= 4) {
-      memcpy(out + (a - offset), stateArrayOf(s, g.kind) + (a - gs), b - a);
-    } else {
+    } else if (g.kind == 5 || g.kind == 6) {
       const LsFillCtx c = { s, g.kind, gs, offset, out };
       stateFillRecords(c, a, b);
+    } else {
+      memcpy(out + (a - offset), stateArrayOf(s, g.kind) + (a - gs), b - a);
     }
   }
 }
@@ -172,7 +181,7 @@ static void stateDecodeMark(const uint8_t* in, LsDeleteMark* m) {
 static void stateDecodeConsumer(const uint8_t* in, LsConsumer* c) {
   memset(c, 0, sizeof(*c));
   memcpy(c->name, in, LS_CONSUMER_NAME_MAX);
-  c->ack_seq = lsGetU32(in + 8);
+  c->ack_seq = lsGetU32(in + LS_CONSUMER_NAME_MAX);
 }
 
 bool lsStateApplySlice(LsStore* s, uint32_t offset, const uint8_t* in, uint32_t len) {
@@ -190,6 +199,9 @@ bool lsStateApplySlice(LsStore* s, uint32_t offset, const uint8_t* in, uint32_t 
     s->marks_count = lsGetU16(in + LS_ST_OFF_COUNT);
     s->spool_number_max = lsGetU32(in + LS_ST_OFF_SPOOLMAX);
     s->buffer_base_seq = lsGetU32(in + LS_ST_OFF_BASE);
+    memcpy(s->setting_currency, in + LS_ST_OFF_CURRENCY, sizeof(s->setting_currency));
+    s->setting_currency[sizeof(s->setting_currency) - 1] = '\0';
+    s->setting_round_prices = in[LS_ST_OFF_ROUND];
     if (s->marks_head >= LS_DELETE_MARKS || s->marks_count > LS_DELETE_MARKS) return false;
   }
   const uint32_t end = offset + len;
@@ -200,7 +212,7 @@ bool lsStateApplySlice(LsStore* s, uint32_t offset, const uint8_t* in, uint32_t 
     const uint32_t a = gs > offset ? gs : offset;
     const uint32_t b = ge < end ? ge : end;
     if (a >= b) continue;
-    if (g.kind <= 4) {
+    if (g.kind <= 4 || g.kind == 7 || g.kind == 8) {
       uint8_t* dst = const_cast<uint8_t*>(stateArrayOf(s, g.kind));
       memcpy(dst + (a - gs), in + (a - offset), b - a);
     } else {
@@ -238,4 +250,3 @@ LsStatus lsStateDecode(LsStore* s, const uint8_t* in, size_t in_len) {
   }
   return LS_OK;
 }
-

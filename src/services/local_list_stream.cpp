@@ -49,16 +49,26 @@ static int stepFilament(LsListStream* s, const char** data, size_t* len) {
     LsFilamentRec f;
     LsVendorRec v = {};
     if (lsStoreGetFilament(s->ctx->store, (int)s->slot, f) != LS_OK) continue;
+    lsColdLoadRec(*s->ctx, LS_TYPE_FILAMENT, (int)s->slot, &f);
     if (s->byA && strcmp(f.external_id, s->wantA) != 0) continue;
     if (s->byB && strcmp(f.article_number, s->wantB) != 0) continue;
-    const int vs = lsStoreFindVendorById(s->ctx->store, f.vendor_id);
-    if (vs >= 0) (void)lsStoreGetVendor(s->ctx->store, vs, v);
-    s->slot++;
+    int vslot = -1;
+    if (f.vendor_id) {
+      vslot = lsStoreFindVendorById(s->ctx->store, f.vendor_id);
+      if (vslot >= 0) {
+        (void)lsStoreGetVendor(s->ctx->store, vslot, v);
+        lsColdLoadRec(*s->ctx, LS_TYPE_VENDOR, vslot, &v);
+      }
+    }
+    const uint32_t fslot = s->slot++;
     Jw w;
     jwInit(&w, s->buf, s->buf_size);
     if (!s->first) jwCh(&w, ',');
     s->first = false;
-    jwFilament(&w, f, vs >= 0 ? &v : nullptr);
+    LsJsonCtx jc = { s->ctx->store, s->ctx->base_url, nullptr,
+                     lsCommentOf(*s->ctx, LS_TYPE_FILAMENT, (int)fslot),
+                     vslot >= 0 ? lsCommentOf(*s->ctx, LS_TYPE_VENDOR, vslot) : "" };
+    jwFilament(&w, f, vslot >= 0 ? &v : nullptr, &jc);
     if (!w.ok) return 2;
     *data = s->buf;
     *len = w.pos;
@@ -71,13 +81,16 @@ static int stepVendor(LsListStream* s, const char** data, size_t* len) {
   for (; s->slot < LS_MAX_VENDORS; s->slot++) {
     LsVendorRec v;
     if (lsStoreGetVendor(s->ctx->store, (int)s->slot, v) != LS_OK) continue;
+    lsColdLoadRec(*s->ctx, LS_TYPE_VENDOR, (int)s->slot, &v);
     if (s->byA && strcasecmp(v.name, s->wantA) != 0) continue;
-    s->slot++;
+    const uint32_t vslot = s->slot++;
     Jw w;
     jwInit(&w, s->buf, s->buf_size);
     if (!s->first) jwCh(&w, ',');
     s->first = false;
-    jwVendor(&w, v);
+    LsJsonCtx jc = { s->ctx->store, s->ctx->base_url, nullptr, nullptr,
+                     lsCommentOf(*s->ctx, LS_TYPE_VENDOR, (int)vslot) };
+    jwVendor(&w, v, &jc);
     if (!w.ok) return 2;
     *data = s->buf;
     *len = w.pos;

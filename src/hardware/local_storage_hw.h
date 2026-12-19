@@ -40,8 +40,17 @@ int  localStorageCatalogStatus();
 bool localStorageCatalogIo(LsCatalogIo* out);
 // Fills the spoolman context (store, base url) for a streaming read.
 bool localStorageSpoolmanCtx(LsSpoolmanCtx* out);
+// Releases the reader hold taken by localStorageSpoolmanCtx (W1/Review #1).
+void localStorageReleaseReader();
+bool localStorageAcquireReader(LsStore** store, LsArchiveIndex** archive);
+// Archive callbacks exposed for the streaming context.
+int localStorageArchiveFindTag(void* ctx, const char* uid);
+int localStorageArchiveFindId(void* ctx, uint32_t id);
+bool localStorageArchiveReadCb(void* ctx, uint32_t slot, LsSpoolRec* sp,
+                               LsFilamentRec* fil, LsVendorRec* ven);
 // Closes the cached card file handle (before removals, SD card changes).
 void localStorageFileClose();
+bool localStorageWipeJournal();
 // True while the inventory is still loading from the card in the background.
 bool localStorageLoading();
 void localStorageTick();
@@ -98,6 +107,8 @@ size_t localInventoryBaseUrl(char* out, size_t n);
 // Lock before touching the store; unlock when done.
 void localInventoryLock();
 void localInventoryUnlock();
+void localStorageLockRaw();
+void localStorageUnlockRaw();
 LsStore* localInventoryStore();
 LsStorage* localInventoryDev();
 LsArchiveIndex* localInventoryArchive();
@@ -126,13 +137,23 @@ bool localInventorySetAck(uint32_t seq, const char* name);
 bool localStorageTestCorruptCatalog();
 bool localStorageTestCorruptStands();
 bool localStorageTestFailWrite(uint8_t mode);
-// Before an OTA update: write a fresh export slot and a fresh stand.
+// Before an OTA update: write a fresh export slot and a fresh stand as its
+// own step (C-19). Start it, poll the status, and upload when done.
 void localInventoryPrepareOta();
+void localInventoryOtaPrepareStart();
+// state: 0 idle, 1 running, 2 done, 3 failed
+uint8_t localInventoryOtaPrepareStatus(uint8_t* pct);
 // Validates an export JSON and starts writing it as a new stand (P2 import).
 LsStatus localInventoryImportJson(const char* json, size_t len, char* err, size_t err_size);
 // Import a backup from a JSON file on the card (uploaded to /spoolmanscale/).
 LsStatus localInventoryImportFile(const char* path, char* err, size_t err_size);
 
+// Card cold-data port for the local Spoolman emulator (cold fields and comments).
+bool localInventoryColdLoad(void* ctx, uint8_t type, int slot, void* rec);
+bool localInventoryColdSave(void* ctx, uint8_t type, int slot, const void* rec);
+const char* localInventoryCommentGet(void* ctx, uint8_t type, int slot);
+bool localInventoryCommentSet(void* ctx, uint8_t type, int slot, const char* text);
+const char* localInventoryArchiveCommentGet(void* ctx, uint32_t slot, uint8_t which);
 // The weiche (spoolman_api.cpp) asks the local store for a Spoolman request.
 // Runs under the storage lock; status is written to *status.
 bool localStorageHandle(const LsSpoolmanReq& req, char* out, size_t out_size, int* status);

@@ -101,6 +101,7 @@ void handlePowerManagement() {
     // Deep sleep waits until a running stand write or verify is finished
     // (N-11): the loop keeps stepping the storage, the next pass sleeps.
     if (!localStorageSleepReady()) return;
+    localStorageFileClose();
     Serial.println("Deep sleep...");
     logSD(sleep_now ? "Deep sleep: entering, asked for over the web" : "Deep sleep: entering");
     const bool wake_armed = nfcWakeTestBeforeSleep();   // false unless the wake test is on

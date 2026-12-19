@@ -351,12 +351,8 @@ static String body() {
          // bytes can be counted on the way out, and then the same wait for the
          // device to come back that the GitHub install has (Nikolai, 26.09.2026).
          "function fwSay(t){var m=document.getElementById('fwmsg');m.className='msg bad';m.textContent=t;}"
-         "function fwUpload(e){e.preventDefault();"
-         "var inp=document.querySelector('#fwform input[type=file]'),f=inp&&inp.files[0];if(!f)return;"
-         "if(SLOT&&f.size>SLOT){fwSay(G.toobig.replace('{s}',mb(SLOT)));return;}"
-         "rModal(false,G.uploading,G.keep);"
-         "var s=document.getElementById('rsec'),bar=document.getElementById('rbar'),"
-         "bi=document.getElementById('rbari'),sent=false;bar.style.display='block';"
+         "function fwSend(f){"
+         "var s=document.getElementById('rsec'),bi=document.getElementById('rbari'),sent=false;"
          "var fd=new FormData();fd.append('firmware',f,f.name);"
          "var x=new XMLHttpRequest();x.open('POST','/update');"
          "x.upload.onprogress=function(ev){if(!ev.lengthComputable)return;"
@@ -364,10 +360,24 @@ static String body() {
          "s.textContent=mb(ev.loaded)+' / '+mb(ev.total)+' - '+p+' %';if(p>=100)sent=true;};"
          "x.onload=function(){if(x.status===200&&x.responseText.indexOf('&#10003;')>=0)fwBack();"
          "else{document.getElementById('rbox').style.display='none';fwSay(G.upfail);}};"
-         // A drop after the last byte is the restart overtaking the reply.
          "x.onerror=function(){if(sent)fwBack();"
          "else{document.getElementById('rbox').style.display='none';fwSay(G.upfail);}};"
          "x.send(fd);}"
+         "function fwUpload(e){e.preventDefault();"
+         "var inp=document.querySelector('#fwform input[type=file]'),f=inp&&inp.files[0];if(!f)return;"
+         "if(SLOT&&f.size>SLOT){fwSay(G.toobig.replace('{s}',mb(SLOT)));return;}"
+         "rModal(false,G.uploading,G.keep);"
+         "var s=document.getElementById('rsec'),bar=document.getElementById('rbar'),"
+         "bi=document.getElementById('rbari');bar.style.display='block';"
+         "fetch('/api/ota/prepare',{method:'POST'}).then(function(r){if(!r.ok)throw 0;"
+         "function poll(){fetch('/api/ota/prepstatus',{cache:'no-store'}).then(function(r){"
+         "if(!r.ok)throw 0;return r.json();}).then(function(d){"
+         "bi.style.width=d.pct+'%';s.textContent=G.uploading+' '+d.pct+' %';"
+         "if(d.state===2)fwSend(f);"
+         "else if(d.state===3){document.getElementById('rbox').style.display='none';fwSay(G.upfail);}"
+         "else setTimeout(poll,250);}).catch(function(){"
+         "document.getElementById('rbox').style.display='none';fwSay(G.upfail);});}poll();"
+         "}).catch(function(){document.getElementById('rbox').style.display='none';fwSay(G.upfail);});}"
          // Back once /status.json answers again - after it was seen gone, or
          // after long enough that a missed gap cannot reload the old build.
          "function fwBack(){document.getElementById('rtitle').textContent=G.restarting;"
@@ -523,6 +533,19 @@ static void routes(WebServer &srv) {
   });
 
 
+  srv.on("/api/ota/prepare", HTTP_POST, [&srv]() {
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
+    localInventoryOtaPrepareStart();
+    srv.send(200, "application/json", "{\"ok\":true}");
+  });
+  srv.on("/api/ota/prepstatus", HTTP_GET, [&srv]() {
+    if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_LOGS))) return;
+    uint8_t pct = 0;
+    const uint8_t st = localInventoryOtaPrepareStatus(&pct);
+    char j[64];
+    snprintf(j, sizeof(j), "{\"state\":%u,\"pct\":%u}", (unsigned)st, (unsigned)pct);
+    srv.send(200, "application/json", j);
+  });
   srv.on("/api/ota/check", HTTP_POST, [&srv]() {
     if (!webRequire(srv, GATE_MAINT, T(STR_W_NAV_FIRMWARE))) return;
     // A check that is in, or on its way, comes before every other answer:
@@ -785,7 +808,6 @@ static void routesTail(WebServer &srv) {
         }
         Serial.printf("OTA start: %s\n", upload.filename.c_str());
         ota_upload_active = true;
-        localInventoryPrepareOta();
         if (Update.isRunning()) Update.abort();  // clean up any previous failed upload
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
           logSDf("OTA: begin() failed, error %u", (unsigned)Update.getError());

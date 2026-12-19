@@ -121,6 +121,13 @@ static void loadProfileAddress() {
 
 static void loadProfileAccess() {
   const BackendProfileKeys& k = backendProfileKeys(backendProfileId());
+  if (!k.auth[0]) {  // W10: BP_LOCAL has no NVS keys of its own
+    s_sm_auth = SM_AUTH_NONE;
+    s_sm_user[0] = '\0';
+    s_sm_secret[0] = '\0';
+    s_sm_bind[0] = '\0';
+    return;
+  }
   const uint8_t sm_auth = prefsGetUChar(k.auth, SM_AUTH_NONE);
   s_sm_auth = (sm_auth <= SM_AUTH_BASIC) ? sm_auth : SM_AUTH_NONE;
   String sm_user = prefsGetString(k.user, "");

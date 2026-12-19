@@ -78,7 +78,10 @@ static void fillChange(const LsStore* st, const LsArchiveIndex* arch, const LsPi
     if (!arch || p.slot < 0 || (uint32_t)p.slot >= arch->count) return;
     const LsArchiveIndexEntry& ae = arch->entries[p.slot];
     out->id = ae.spool_id;
-    memcpy(out->key, ae.ss_key, LS_KEY_CHARS);
+    char k[LS_KEY_CHARS + 1u];
+    lsArchiveIndexEntryKey(&ae, k);
+    memcpy(out->key, k, LS_KEY_CHARS);
+    out->key[LS_KEY_CHARS] = '\0';
   } else if (p.type == LS_TYPE_SPOOL) {
     LsSpoolRec r; (void)lsStoreGetSpool(st, p.slot, r);
     out->id = r.id; snprintf(out->key, sizeof(out->key), "%s", r.ss_key);

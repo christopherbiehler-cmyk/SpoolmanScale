@@ -67,9 +67,9 @@ int main() {
   strcpy(s.ss_key, "KEY00005");
   s.rev_seq = 10;
   s.updated_at = 1000;
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED;
   s.filament_id = 1;
-  s.remaining_weight = 1000.0f;
+  s.used_weight = 1000.0f;
   lsStoreInit(&g_store, "7K3M9QPX", 0);
   assert(lsStoreAddSpool(&g_store, s) == LS_OK);
   assert(g_store.seq == 0);
@@ -77,7 +77,7 @@ int main() {
   LsSpoolRec before, after;
   assert(lsStoreFindSpoolRec(&g_store, 5, before) == LS_OK);
   after = before;
-  after.remaining_weight = 812.0f;
+  after.used_weight = 812.0f;
   after.updated_at = 2000;
   uint8_t ent[256];
   size_t en = entryFields(ent, sizeof(ent), 11, before, after);
@@ -86,27 +86,27 @@ int main() {
   assert(g_store.seq == 11);
   LsSpoolRec now;
   assert(lsStoreFindSpoolRec(&g_store, 5, now) == LS_OK);
-  assert(now.rev_seq == 11 && now.updated_at == 2000 && now.remaining_weight == 812.0f);
+  assert(now.rev_seq == 11 && now.updated_at == 2000 && now.used_weight == 812.0f);
 
   // A newer change moves rev_seq further.
   LsSpoolRec b2 = now, a2 = now;
-  a2.remaining_weight = 700.0f;
+  a2.used_weight = 700.0f;
   a2.updated_at = 3000;
   en = entryFields(ent, sizeof(ent), 15, b2, a2);
   assert(lsStoreApplyEntry(&g_store, ent, en) == LS_OK);
   assert(lsStoreFindSpoolRec(&g_store, 5, now) == LS_OK);
-  assert(now.rev_seq == 15 && now.updated_at == 3000 && now.remaining_weight == 700.0f);
+  assert(now.rev_seq == 15 && now.updated_at == 3000 && now.used_weight == 700.0f);
   assert(g_store.seq == 15);
 
   // A stale entry (older seq than rev_seq) is ignored and never lowers seq.
   LsSpoolRec b3 = now, a3 = now;
-  a3.remaining_weight = 1.0f;
+  a3.used_weight = 1.0f;
   a3.updated_at = 1;
   en = entryFields(ent, sizeof(ent), 12, b3, a3);
   assert(en > 0);
   assert(lsStoreApplyEntry(&g_store, ent, en) == LS_OK);
   assert(lsStoreFindSpoolRec(&g_store, 5, now) == LS_OK);
-  assert(now.rev_seq == 15 && now.remaining_weight == 700.0f && now.updated_at == 3000);
+  assert(now.rev_seq == 15 && now.used_weight == 700.0f && now.updated_at == 3000);
   assert(g_store.seq == 15);
 
   // An entry with a higher seq moves the store seq, even without a record change.
@@ -132,7 +132,7 @@ int main() {
     assert(restarted.seq == 21);
     LsSpoolRec r;
     assert(lsStoreFindSpoolRec(&restarted, 5, r) == LS_OK);
-    assert(r.rev_seq == 15 && r.remaining_weight == 700.0f);
+    assert(r.rev_seq == 15 && r.used_weight == 700.0f);
   }
   return 0;
 }

@@ -14,11 +14,19 @@ static void removeIfExists(const char* path) {
 
 bool localInventoryWipeCard() {
   localStorageFileClose();
+  (void)localStorageWipeJournal();
   removeIfExists(LS_PATH_STATE_A);
   removeIfExists(LS_PATH_STATE_B);
   removeIfExists(LS_PATH_ARCHIVE);
   removeIfExists(LS_PATH_ARCHIVE_INDEX);
+  removeIfExists(LS_PATH_ARCHIVE_NEW);
+  removeIfExists(LS_PATH_ARCHIVE_INDEX_NEW);
   removeIfExists(LS_PATH_COMMENTS);
+  removeIfExists(LS_PATH_FILAMENT_COMMENTS);
+  removeIfExists(LS_PATH_VENDOR_COMMENTS);
+  removeIfExists(LS_PATH_VENDOR_COLD);
+  removeIfExists(LS_PATH_FILAMENT_COLD);
+  removeIfExists(LS_PATH_SPOOL_COLD);
   removeIfExists(LS_PATH_INFO);
   removeIfExists(LS_PATH_README);
   removeIfExists(LS_PATH_CATALOG_A);

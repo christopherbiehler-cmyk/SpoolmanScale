@@ -41,6 +41,13 @@ static LsStatus boot(LsStorage* dev, LsStore* st, LsArchiveIndex* ar, const char
   return s;
 }
 
+struct FailCard { SimCard sim; int fail_reads; };
+static bool failFileRead(void* ctx, const char* path, uint32_t off, uint8_t* buf, uint32_t len) {
+  FailCard* f = (FailCard*)ctx;
+  if (f->fail_reads > 0) { f->fail_reads--; return false; }
+  return simFileRead(&f->sim, path, off, buf, len);
+}
+
 static size_t buildEntry(uint8_t* out, size_t cap, uint8_t type, uint32_t seq,
                          const char* inv, const uint8_t* payload, uint16_t plen) {
   LsEntryView v = {};
@@ -58,9 +65,9 @@ static LsSpoolRec makeSpool(uint32_t id, const char* key) {
   strcpy(s.ss_key, key);
   s.rev_seq = 1;
   s.updated_at = 100;
-  s.valid = LS_SPV_FILAMENT | LS_SPV_REMAINING | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
+  s.valid = LS_SPV_FILAMENT | LS_SPV_USED | LS_SPV_INITIAL | LS_SPV_SPOOL_WEIGHT;
   s.filament_id = 3;
-  s.remaining_weight = 1000.0f;
+  s.used_weight = 1000.0f;
   s.initial_weight = 1000.0f;
   s.spool_weight = 196.0f;
   s.registered = 1734000000u;
@@ -81,7 +88,7 @@ int main() {
     assert(g_sim.files_present[id] == 1);
   }
   assert(g_sim.readme[0] != 0);
-  assert(strstr((const char*)g_sim.info, "\"format_version\":1") != nullptr);
+  assert(strstr((const char*)g_sim.info, "\"format_version\":2") != nullptr);
   assert(lsStorageLoading(&g_dev) == false);
   pump(&g_dev, &t, true);
   assert(g_dev.wr_phase == LS_WR_IDLE && g_dev.force_write == 0);
@@ -145,7 +152,7 @@ int main() {
     assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
     LsSpoolRec got;
     assert(lsStoreFindSpoolRec(&st2, 1, got) == LS_OK);
-    assert(got.remaining_weight == 1000.0f && st2.seq == 1);
+    assert(got.used_weight == 1000.0f && st2.seq == 1);
     assert(dev2.slot_valid[1] == 1 && dev2.slot_valid[0] == 0);
   }
 
@@ -153,7 +160,7 @@ int main() {
   LsSpoolRec before;
   assert(lsStoreFindSpoolRec(&g_st, 1, before) == LS_OK);
   LsSpoolRec after = before;
-  after.remaining_weight = 812.0f;
+  after.used_weight = 812.0f;
   after.updated_at = 200;
   uint8_t pay[64];
   size_t plen = 0;
@@ -168,7 +175,7 @@ int main() {
     assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
     LsSpoolRec got;
     assert(lsStoreFindSpoolRec(&st2, 1, got) == LS_OK);
-    assert(got.remaining_weight == 812.0f && got.rev_seq == 2 && st2.seq == 2);
+    assert(got.used_weight == 812.0f && got.rev_seq == 2 && st2.seq == 2);
   }
   // The next stand goes to the older slot A and carries seq 2.
   pump(&g_dev, &t, true);
@@ -181,7 +188,7 @@ int main() {
     assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
     LsSpoolRec a, b;
     assert(lsStoreFindSpoolRec(&st2, 1, a) == LS_OK);
-    b = a; b.remaining_weight = 700.0f; b.updated_at = 300;
+    b = a; b.used_weight = 700.0f; b.updated_at = 300;
     assert(lsPatchEncodeSpool(a, b, pay, sizeof(pay), &plen));
     uint32_t s3 = lsStoreNextSeq(&st2);  // 3
     size_t elen = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, s3, id, pay, (uint16_t)plen);
@@ -230,12 +237,15 @@ int main() {
     ven = {}; ven.id = 7; strcpy(ven.ss_key, "KEYV0007"); strcpy(ven.name, "Bambu Lab");
     assert(lsStorageArchiveAdd(&g_dev, sp, fil, ven) == LS_OK);
     assert(g_arch.count == 1);
+    g_st.seq += 10;
+    g_dev.force_write = 1;
+    pump(&g_dev, &t, true);
     LsSpoolRec dsp; LsFilamentRec dfil; LsVendorRec dven;
     assert(lsStorageArchiveRead(&g_dev, 0, dsp, dfil, dven) == LS_OK);
     assert(dsp.id == 12 && strcmp(dsp.ss_key, "KEY00012") == 0 && dsp.rev_seq == 50);
     assert(dfil.id == 3 && strcmp(dfil.name, "Matte Black") == 0);
     assert(dven.id == 7 && strcmp(dven.name, "Bambu Lab") == 0);
-    assert(lsArchiveFindByTag(&g_arch, "04A1B2C3D4E5F6") == 0);
+    assert(lsArchiveFindByTag(&g_st, &g_arch, "04A1B2C3D4E5F6") == 0);
   }
 
   // ---- History append, read back, rollover ----
@@ -258,7 +268,7 @@ int main() {
     assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
     assert(dev2.archive->count == 1);
     assert(dev2.hist_file == 2 && dev2.hist_used == 32);
-    assert(lsArchiveFindByTag(dev2.archive, "04:A1:B2:C3:D4:E5:F6") == 0);
+    assert(lsArchiveFindByTag(&st2, dev2.archive, "04:A1:B2:C3:D4:E5:F6") == 0);
   }
 
   // ---- Import: new stand, seq above the highest, marks floor jumps ----
@@ -283,7 +293,7 @@ int main() {
     assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
     assert(st2.seq == iseq && st2.marks_complete_from == iseq);
     LsSpoolRec got;
-    assert(lsStoreFindSpoolRec(&st2, 5, got) == LS_OK && got.remaining_weight == 1000.0f);
+    assert(lsStoreFindSpoolRec(&st2, 5, got) == LS_OK && got.used_weight == 1000.0f);
     assert(lsStoreFindSpoolById(&st2, 1) < 0);  // the imported stand replaced the old one
   }
 
@@ -300,22 +310,131 @@ int main() {
 
   // ---- LS-08 foreign journal entry is never applied ----
   {
+    static uint8_t saved_flash[LS_FLASH_BUFFER_BYTES];
+    memcpy(saved_flash, g_sim.flash, sizeof(saved_flash));
     static LsStore stA; static LsArchiveIndex arA; static LsStorage devA;
     assert(boot(&devA, &stA, &arA, id, &t) == LS_OK);
     assert(lsStorageJournalPrepare(&devA) == true);
     uint8_t fpay[64]; size_t flen = 0;
     LsSpoolRec spx = makeSpool(9, "KEY00009");
-    LsSpoolRec b9 = spx, a9 = spx; a9.remaining_weight = 1.0f; a9.updated_at = 999;
+    LsSpoolRec b9 = spx, a9 = spx; a9.used_weight = 1.0f; a9.updated_at = 999;
     assert(lsPatchEncodeSpool(b9, a9, fpay, sizeof(fpay), &flen));
     uint8_t fent[128];
     size_t fen = buildEntry(fent, sizeof(fent), LS_ENTRY_FIELDS, 900, "OTHERINV", fpay, (uint16_t)flen);
     assert(lsStorageJournalAppend(&devA, fent, fen) == LS_OK);
     static LsStore st2; static LsArchiveIndex ar2; static LsStorage dev2;
-    assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
+    const int ops_before = g_sim.op_count;
+    assert(boot(&dev2, &st2, &ar2, id, &t) == LS_ERR_FOREIGN);
     assert(dev2.foreign_journal == 1);
-    LsSpoolRec got;
-    assert(lsStoreFindSpoolRec(&st2, 5, got) == LS_OK && got.remaining_weight == 1000.0f);
-    assert(st2.seq == stA.seq);  // the foreign entry's seq 900 never moved seq
+    assert(dev2.boot_status == LS_ERR_FOREIGN);
+    assert(g_sim.op_count == ops_before);  // nothing written or erased
+    // The foreign journal entry is still there and is not counted in last_seq.
+    assert(lsStorageProbeCard(&g_io, id).state == LS_CARD_OWN);
+    memcpy(g_sim.flash, saved_flash, sizeof(saved_flash));
+  }
+
+  // ---- K1: pure card probe distinguishes every card state ----
+  {
+    static SimCard sim; memset(&sim, 0, sizeof(sim));
+    sim.card_present = 1;
+    memset(sim.flash, 0xFF, sizeof(sim.flash));
+    simArmCut(&sim, -1, false);
+    static LsIo io; simBind(&io, &sim);
+    assert(lsStorageProbeCard(&io, "ABCDEFGH").state == LS_CARD_NONE);
+
+    static LsStore st; memset(&st, 0, sizeof(st)); static LsArchiveIndex ar; memset(&ar, 0, sizeof(ar)); static LsStorage dev; memset(&dev, 0, sizeof(dev));
+    assert(lsStorageSetup(&io, &st, &ar, 0x123456789BULL, &dev) == LS_OK);
+    uint32_t tt = 1000; pump(&dev, &tt, true);
+    char own[LS_INV_ID_CHARS + 1]; strcpy(own, st.inventory_id);
+    assert(lsStorageProbeCard(&io, own).state == LS_CARD_OWN);
+    assert(lsStorageProbeCard(&io, "OTHERCARD").state == LS_CARD_FOREIGN);
+    assert(lsStorageProbeCard(&io, "").state == LS_CARD_FOREIGN);
+    assert(strcmp(lsStorageProbeCard(&io, own).inventory_id, own) == 0);
+
+    // Marker without a valid stand is not silently set up (K1/K3).
+    static SimCard marker; memset(&marker, 0, sizeof(marker));
+    marker.card_present = 1;
+    marker.files_present[0] = 1;
+    static LsIo mio; simBind(&mio, &marker);
+    assert(lsStorageProbeCard(&mio, "ABCDEFGH").state == LS_CARD_BROKEN);
+
+    // Newer and older format versions are told apart.
+    sim.state[0][4] = LS_FORMAT_VERSION + 1;
+    assert(lsStorageProbeCard(&io, own).state == LS_CARD_NEWER);
+    sim.state[0][4] = LS_FORMAT_VERSION - 1;
+    assert(lsStorageProbeCard(&io, own).state == LS_CARD_OLDER);
+    sim.state[0][4] = LS_FORMAT_VERSION;
+
+    // One transient read failure is retried; no write happens.
+    static FailCard fc; memset(&fc, 0, sizeof(fc));
+    fc.sim = sim;
+    fc.sim.op_count = 0;
+    static LsIo fio; simBind(&fio, &fc.sim);
+    fio.file_read = failFileRead;
+    fc.fail_reads = 1;
+    assert(lsStorageProbeCard(&fio, own).state == LS_CARD_OWN);
+    assert(fc.sim.op_count == 0);
+    // A permanently unreadable card is LS_CARD_UNREADABLE, not setup.
+    fc.fail_reads = 100;
+    assert(lsStorageProbeCard(&fio, own).state == LS_CARD_UNREADABLE);
+  }
+
+  // ---- K2: setup with foreign journal entries keeps them (LS-08) ----
+  {
+    static SimCard sim; memset(&sim, 0, sizeof(sim));
+    sim.card_present = 1;
+    memset(sim.flash, 0xFF, sizeof(sim.flash));
+    simArmCut(&sim, -1, false);
+    static LsIo io; simBind(&io, &sim);
+    static LsStore st; memset(&st, 0, sizeof(st)); static LsArchiveIndex ar; memset(&ar, 0, sizeof(ar)); static LsStorage dev; memset(&dev, 0, sizeof(dev));
+    assert(lsStorageSetup(&io, &st, &ar, 0x123456789DULL, &dev) == LS_OK);
+    assert(lsStorageJournalPrepare(&dev));
+    uint8_t pay[64]; size_t plen = 0;
+    LsSpoolRec a = makeSpool(7, "KEY00007"), b = a; b.used_weight = 1.0f; b.updated_at = 200;
+    assert(lsPatchEncodeSpool(a, b, pay, sizeof(pay), &plen));
+    uint8_t ent2[128];
+    size_t elen2 = buildEntry(ent2, sizeof(ent2), LS_ENTRY_FIELDS, 5, st.inventory_id, pay, (uint16_t)plen);
+    assert(lsStorageJournalAppend(&dev, ent2, elen2) == LS_OK);
+    static SimCard blank; memset(&blank, 0, sizeof(blank));
+    blank.card_present = 1;
+    memcpy(blank.flash, sim.flash, sizeof(blank.flash));
+    simArmCut(&blank, -1, false);
+    static LsIo bio; simBind(&bio, &blank);
+    uint8_t before[16];
+    memcpy((void*)before, blank.flash + LS_FLASH_SECTOR_HEADER_BYTES, sizeof(before));
+    static LsStorage dev2; memset(&dev2, 0, sizeof(dev2));
+    assert(lsStorageSetup(&bio, &st, &ar, 0x123456789DULL, &dev2) == LS_ERR_FOREIGN);
+    assert(memcmp(before, blank.flash + LS_FLASH_SECTOR_HEADER_BYTES, sizeof(before)) == 0);
+    assert(blank.files_present[0] == 0);
+  }
+
+  // ---- K3: both stands bad -> LS_ERR_NO_STAND, no write, no valid slot ----
+  {
+    static SimCard sim; memset(&sim, 0, sizeof(sim));
+    sim.card_present = 1;
+    memset(sim.flash, 0xFF, sizeof(sim.flash));
+    simArmCut(&sim, -1, false);
+    static LsIo io; simBind(&io, &sim);
+    static LsStore st; memset(&st, 0, sizeof(st)); static LsArchiveIndex ar; memset(&ar, 0, sizeof(ar)); static LsStorage dev; memset(&dev, 0, sizeof(dev));
+    assert(lsStorageSetup(&io, &st, &ar, 0x123456789EULL, &dev) == LS_OK);
+    uint32_t tt = 1000;
+    pump(&dev, &tt, true);
+    char own[LS_INV_ID_CHARS + 1]; strcpy(own, st.inventory_id);
+    // Make both stands look valid at the head but fail CRC.
+    memcpy(sim.state[1], sim.state[0], LS_STATE_BYTES);
+    sim.state[0][LS_STATE_BYTES - 1] ^= 0x5A;
+    sim.state[1][LS_STATE_BYTES - 1] ^= 0x5A;
+    static LsStore st2; memset(&st2, 0, sizeof(st2)); static LsArchiveIndex ar2; memset(&ar2, 0, sizeof(ar2)); static LsStorage dev2; memset(&dev2, 0, sizeof(dev2));
+    LsBootCfg cfg = { own, tt };
+    const int ops_before = sim.op_count;
+    assert(lsStorageBoot(&io, &st2, &ar2, cfg, &dev2) == LS_OK);
+    for (int i = 0; i < 4000 && dev2.loading; i++) { tt += 5; lsStorageStep(&dev2, true, tt); }
+    assert(!dev2.loading);
+    assert(dev2.boot_status == LS_ERR_NO_STAND);
+    assert(dev2.load_fail[0] == 1 && dev2.load_fail[1] == 1);
+    assert(dev2.slot_valid[0] == 0 && dev2.slot_valid[1] == 0);
+    assert(dev2.wr_phase == LS_WR_IDLE);
+    assert(sim.op_count == ops_before);
   }
 
   // ---- LS-12 newer format version: card not written ----
@@ -331,16 +450,30 @@ int main() {
 # The LS-12/LS-06/fallback/no-card scenarios use their own compact block below
 # (appended instead of the placeholder above).
 source = source.rsplit("  // ---- LS-12 newer format version: card not written ----", 1)[0] + r'''
-  // ---- LS-12 newer format version: card not written ----
+  // ---- Mixed version: one newer stand, one current stand -> current boots ----
   {
     static LsStore st2; static LsArchiveIndex ar2; static LsStorage dev2;
     uint8_t saved = g_sim.state[0][4];
     g_sim.state[0][4] = LS_FORMAT_VERSION + 1;
     const int ops_before = g_sim.op_count;
+    assert(boot(&dev2, &st2, &ar2, id, &t) == LS_OK);
+    assert(dev2.boot_status == LS_OK);
+    assert(g_sim.op_count == ops_before);  // current stand read only
+    g_sim.state[0][4] = saved;
+  }
+
+  // ---- LS-12 newer format version: no current stand -> card not written ----
+  {
+    static LsStore st2; static LsArchiveIndex ar2; static LsStorage dev2;
+    uint8_t s0 = g_sim.state[0][4], s1 = g_sim.state[1][4];
+    g_sim.state[0][4] = LS_FORMAT_VERSION + 1;
+    g_sim.state[1][4] = LS_FORMAT_VERSION + 1;
+    const int ops_before = g_sim.op_count;
     LsBootCfg cfg = { id, t };
     assert(lsStorageBoot(&g_io, &st2, &ar2, cfg, &dev2) == LS_ERR_FORMAT_NEWER);
     assert(g_sim.op_count == ops_before);  // card not written
-    g_sim.state[0][4] = saved;
+    g_sim.state[0][4] = s0;
+    g_sim.state[1][4] = s1;
   }
 
   // ---- LS-06: neither stand valid ----
@@ -371,7 +504,7 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     LsSpoolRec got;
     assert(lsStoreFindSpoolRec(&st2, 1, got) == LS_OK);
     // the journal still carries entries above the older base, replayed on top
-    assert(got.remaining_weight == 700.0f && st2.seq >= 3);
+    assert(got.used_weight == 700.0f && st2.seq >= 3);
     g_sim.state[newest][5000] ^= 0x01;
   }
 
@@ -427,7 +560,7 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     assert(lsStoreApplyEntry(&g_st, ent, elen) == LS_OK);
     LsSpoolRec w0, w1;
     assert(lsStoreFindSpoolRec(&g_st, 2, w0) == LS_OK);
-    w1 = w0; w1.remaining_weight = 650.0f; w1.updated_at = 200;
+    w1 = w0; w1.used_weight = 650.0f; w1.updated_at = 200;
     assert(lsPatchEncodeSpool(w0, w1, pay, sizeof(pay), &plen));
     elen = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, lsStoreNextSeq(&g_st),
                       id2, pay, (uint16_t)plen);
@@ -437,7 +570,7 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     lsStorageStep(&g_dev, true, tt);
     assert(g_dev.wr_phase != LS_WR_IDLE);
     // The next change arrives while pieces are still being written.
-    w0 = w1; w1.remaining_weight = 550.0f; w1.updated_at = 300;
+    w0 = w1; w1.used_weight = 550.0f; w1.updated_at = 300;
     assert(lsPatchEncodeSpool(w0, w1, pay, sizeof(pay), &plen));
     elen = buildEntry(ent, sizeof(ent), LS_ENTRY_FIELDS, lsStoreNextSeq(&g_st),
                       id2, pay, (uint16_t)plen);
@@ -454,7 +587,7 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     assert(boot(&dev2, &st2, &ar2, id2, &t) == LS_OK);
     LsSpoolRec got;
     assert(lsStoreFindSpoolRec(&st2, 2, got) == LS_OK);
-    assert(got.remaining_weight == 550.0f && got.rev_seq == 3 && st2.seq == 3);
+    assert(got.used_weight == 550.0f && got.rev_seq == 3 && st2.seq == 3);
   }
   // ---- One 4 KB piece per loop pass, paused while busy or not calm ----
   {
@@ -495,13 +628,13 @@ source = source.rsplit("  // ---- LS-12 newer format version: card not written -
     lsStorageStep(&g_dev, true, now, true);   // tag/load: pause even if calm
     assert(g_dev.wr_piece == piece_before);
     now += LS_STAND_MAX_AGE_MS + 100;
-    lsStorageStep(&g_dev, false, now, true);  // busy beats the 5 minute deadline
-    assert(g_dev.wr_piece == piece_before);
+    lsStorageStep(&g_dev, false, now, true);  // W3: deadline finishes even while busy
+    assert(g_dev.wr_piece == piece_before + 1);
     int passes = 0;
     while (g_dev.wr_phase != LS_WR_IDLE && passes < 4000) {
       const uint32_t p0 = g_dev.wr_piece, v0 = g_dev.wr_vpiece;
       now += 5;
-      lsStorageStep(&g_dev, true, now, false);
+      lsStorageStep(&g_dev, true, now, true);
       if (g_dev.wr_phase != LS_WR_IDLE) {
         assert(g_dev.wr_piece - p0 <= 1 && g_dev.wr_vpiece - v0 <= 1);
       }
@@ -526,6 +659,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     str(root / "src/services/local_store.cpp"),
                     str(root / "src/services/local_store_state.cpp"),
                     str(root / "src/services/local_storage.cpp"),
+                    str(root / "src/services/local_storage_archive.cpp"),
+                    str(root / "src/services/local_storage_probe.cpp"),
                     str(root / "src/services/material_family.cpp"),
                     "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
